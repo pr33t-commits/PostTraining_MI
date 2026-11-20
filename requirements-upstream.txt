@@ -1,0 +1,3 @@
+# Match inspected upstream commits; local uncommitted upstream edits are excluded.
+safetune @ git+https://github.com/Lexsi-Labs/SafeTune.git@c1fc49bb44a5193e08f4fac023f2fbbd1a585b3a
+circuitkit @ git+https://github.com/Lexsi-Labs/CircuitKIT.git@601a5d392bab32aa600de5db12abea1cd6b2b6ec

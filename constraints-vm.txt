@@ -1,0 +1,5 @@
+# GPU baseline for the documented CUDA 12.6 installation.
+torch==2.13.0
+torchvision==0.28.0
+transformers==5.23.0
+transformer-lens==3.8.0

@@ -1,0 +1,16 @@
+.env
+.env.*
+!.env.example
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+hf_diagnostic_cache/
+.cache/
+models/
+checkpoints/
+outputs/
+*.safetensors
+*.incomplete
+environment-vm.txt

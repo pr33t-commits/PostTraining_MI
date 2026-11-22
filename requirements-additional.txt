@@ -3,3 +3,4 @@
 # Versions are unpinned pending validation with the project's training environment.
 causal-conv1d
 flash-linear-attention
+openai

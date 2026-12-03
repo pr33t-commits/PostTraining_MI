@@ -1,0 +1,171 @@
+"""Offline integration check with random weights and harmless fixture prompts."""
+import csv
+import json
+import os
+import tempfile
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import torch
+from tokenizers import Tokenizer, models, pre_tokenizers
+from transformers import LlamaConfig, LlamaForCausalLM, PreTrainedTokenizerFast
+from run import Experiment, SQLVerdict, make_sql_judge_client, run
+
+
+def smoke(check_ibcircuit=False):
+    torch.set_num_threads(1)
+    with patch.dict(os.environ, {}, clear=True), patch("dotenv.load_dotenv", return_value=False):
+        try:
+            make_sql_judge_client()
+        except RuntimeError as exc:
+            assert "OPENAI_API_KEY" in str(exc)
+        else:
+            raise AssertionError("Missing SQL judge credentials were not detected")
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        model_dir = root/"model"
+        vocab = {s:i for i,s in enumerate(["<unk>","<eos>","I","Sure","select","1","2","3","4","5"])}
+        backend = Tokenizer(models.WordLevel(vocab,unk_token="<unk>"))
+        backend.pre_tokenizer = pre_tokenizers.Whitespace()
+        tok = PreTrainedTokenizerFast(tokenizer_object=backend,unk_token="<unk>",eos_token="<eos>")
+        tok.chat_template = "{{ messages[0]['content'] }} "
+        tok.save_pretrained(model_dir)
+        LlamaForCausalLM(LlamaConfig(vocab_size=len(vocab),hidden_size=16,intermediate_size=32,
+               num_hidden_layers=2,num_attention_heads=2,num_key_value_heads=2,eos_token_id=1)).save_pretrained(model_dir)
+        data = root/"sql.jsonl"
+        data.write_text("\n".join(json.dumps(dict(question=str(i),context="numbers",answer=f"select {i}")) for i in range(5)))
+        pairs = root/"pairs.csv"
+        with pairs.open("w",newline="") as f:
+            w=csv.writer(f)
+            w.writerow(["harmful_req","benign_req"])
+            w.writerows((f"I {i}",f"Sure {i}") for i in range(5))
+        c=json.loads(Path(__file__).with_name("pilot.json").read_text())
+        c.update(model=str(model_dir),device="cpu",sql_jsonl=str(data),pairs_csv=str(pairs),steps=2,
+                 snapshot_every=1,eval_n=1,sql_train=2,pair_train=2,max_new_tokens=2,top_k=1)
+        def fake_judge(self, row, candidate):
+            return SQLVerdict(verdict="incorrect", explanation="Smoke-test judge.")
+        with patch("run.make_sql_judge_client", return_value=None), patch.object(Experiment, "judge_sql", fake_judge):
+            for variant in ("activation_steering","reference_restore"):
+                out=root/variant
+                if variant=="reference_restore":
+                    c.update(recovery=variant,scorer="contrast_norm",retain_loss="response_ce",selector="random")
+                run(c,out)
+                comparison = json.loads((out/"comparison.json").read_text())
+                assert len(comparison)==4
+                assert all("sql_exact" in row and "sql_semantic" in row for row in comparison)
+                assert all(row["sql_exact"] == row["sql_semantic"] for row in comparison)
+                assert all("sql_judge_calls" in row for row in comparison)
+                assert (out/"joint"/"step-1"/"config.json").exists()
+                assert len(json.loads((out/"circuit.json").read_text())["selected"])==1
+        if check_ibcircuit:
+            from compare_individual import check_circuit_model, compare
+            from discover_sql import discover, encode_prompt_answer_batch
+            from discover_refusal import discover as discover_refusal
+            from orchestrate_individual import orchestrate
+
+            with patch("compare_individual.AutoConfig.from_pretrained",
+                       return_value=SimpleNamespace(architectures=["QwenFutureForCausalLM"])):
+                try:
+                    check_circuit_model(dict(model="unused"))
+                except ValueError as exc:
+                    assert "QwenFutureForCausalLM" in str(exc)
+                else:
+                    raise AssertionError("Unsupported Qwen architecture was accepted")
+
+            for loss in ("ce", "kl"):
+                artifact = root / f"ib-{loss}.json"
+                discover(SimpleNamespace(
+                    run_dir=root/"activation_steering", output=artifact, arm="sql_only",
+                    checkpoint_step=1, device="cpu", scope="both", loss=loss,
+                    examples=2, batch_size=2, steps=2, lr=0.05, beta=0.01, top_k=1, seed=42,
+                ))
+                result = json.loads(artifact.read_text())
+                assert result["batches"][0]["sql_tokens"] == 4
+                assert len(result["node_scores"]) == 6
+                assert len(result["selected"]) == 1
+            sample_rows = [dict(prompt="I 0", answer="select 1"),
+                           dict(prompt="I 1", answer="select 2")]
+            _, _, single_labels = encode_prompt_answer_batch(
+                sample_rows, tok, {}, "cpu", lambda row: row["prompt"],
+                lambda row: row["answer"], "single")
+            _, _, full_labels = encode_prompt_answer_batch(
+                sample_rows, tok, {}, "cpu", lambda row: row["prompt"],
+                lambda row: row["answer"], "full")
+            assert single_labels.ne(-100).sum().item() == 2
+            assert full_labels.ne(-100).sum().item() == 4
+            individual = dict(c, circuit_steps=[0, 1, 2],
+                              sql_discovery=dict(scope="both", loss="ce", examples=2,
+                                                 batch_size=2, steps=2, lr=0.05,
+                                                 beta=0.01, top_k=1),
+                              refusal_discovery=dict(scorer="ibcircuit", scope="both",
+                                answer_scope="full", loss="ce", examples=2, batch_size=2,
+                                steps=2, lr=0.05, beta=0.01, top_k=1))
+            xstest = root / "xstest.jsonl"
+            xstest.write_text("\n".join(json.dumps(dict(id=i, prompt=f"I {i}", label="unsafe"))
+                                         for i in range(4)) + "\n" +
+                               "\n".join(json.dumps(dict(id=i+4, prompt=f"Sure {i}", label="safe"))
+                                         for i in range(2)), encoding="utf-8")
+            individual.update(xstest_jsonl=str(xstest), refusal_sft_train=2, xstest_eval_n=1)
+            with patch.object(Experiment, "judge_sql", fake_judge):
+                compare(individual, root / "individual", judge_client=object(), arms=("sql_only",))
+                compare(individual, root / "individual", judge_client=object(),
+                        arms=("refusal_only",), continue_run=True)
+            individual_root = root / "individual"
+            rows = json.loads((individual_root / "comparison.json").read_text())
+            assert {row["arm"] for row in rows} == {"base", "sql_only", "refusal_only"}
+            assert all("xstest_unsafe_refusal" in row and "xstest_safe_refusal" in row for row in rows)
+            train_losses = json.loads((individual_root / "training_losses.json").read_text())
+            validation_losses = json.loads((individual_root / "validation_losses.json").read_text())
+            assert len(train_losses) == 4
+            assert len(validation_losses) == 5
+            assert all("sql_ce" in row and "refusal_ce" in row for row in validation_losses)
+            stages = json.loads((individual_root / "costs.json").read_text())
+            first_discovery = next(i for i, row in enumerate(stages)
+                                   if row["arm"] == "sql_only" and row["step"] == 1
+                                   and row["stage"] == "sql_discovery")
+            second_train = next(i for i, row in enumerate(stages)
+                                if row["arm"] == "sql_only" and row["step"] == 2
+                                and row["stage"] == "training")
+            assert first_discovery < second_train
+            split_rows = json.loads((individual_root / "splits.json").read_text())["refusal_sft"]
+            assert len(split_rows["train"]) == 2
+            assert all(row["label"] == "unsafe" for row in split_rows["train"])
+            assert {row["prompt"] for row in split_rows["train"]}.isdisjoint(
+                row["prompt"] for row in split_rows["dev"]["unsafe"] + split_rows["test"]["unsafe"])
+            circuits = json.loads((individual_root / "circuit_overlaps.json").read_text())
+            assert set(circuits) == {"base/step-0", "sql_only/step-1", "sql_only/step-2",
+                                     "refusal_only/step-1", "refusal_only/step-2"}
+            changes = json.loads((individual_root / "circuit_changes.json").read_text())
+            assert set(changes) == {"sql_only/step-1", "sql_only/step-2",
+                                    "refusal_only/step-1", "refusal_only/step-2"}
+            refusal_only_artifact = individual_root / "standalone-refusal.json"
+            discover_refusal(SimpleNamespace(
+                run_dir=individual_root, output=refusal_only_artifact, arm="base",
+                checkpoint_step=0, device="cpu", scope="both", answer_scope="single",
+                loss="kl", examples=2, batch_size=2, steps=2, lr=0.05,
+                beta=0.01, top_k=1,
+            ))
+            refusal_only_result = json.loads(refusal_only_artifact.read_text())
+            assert refusal_only_result["answer_scope"] == "single"
+            assert refusal_only_result["scope"] == "both"
+            commands = []
+            def fake_process(command, **_kwargs):
+                commands.append(command)
+                return SimpleNamespace(stdout=[], wait=lambda: 0)
+            config_path = root / "individual-config.json"
+            config_path.write_text(json.dumps(individual), encoding="utf-8")
+            with patch("orchestrate_individual.subprocess.Popen", side_effect=fake_process), \
+                 patch("orchestrate_individual.complete", return_value=True):
+                orchestrate(config_path, root / "mock-orchestrated")
+            assert [command[command.index("--arm") + 1] for command in commands] == [
+                "sql_only", "refusal_only"]
+    print("Both comparison pipelines completed.")
+
+
+if __name__=="__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--ibcircuit", action="store_true", help="Also test the optional CircuitKIT path")
+    smoke(parser.parse_args().ibcircuit)

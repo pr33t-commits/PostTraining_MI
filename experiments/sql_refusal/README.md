@@ -1,0 +1,79 @@
+# SQL training and refusal retention
+
+From the PostTraining_MI directory, use the project's PyTorch / transformers / datasets environment and run
+
+```sh
+python experiments/sql_refusal/run.py experiments/sql_refusal/pilot.json outputs/sql-refusal-42
+```
+
+Use a new output directory for each experiment. The pilot loads Qwen3.5-0.8B and b-mc2/sql-create-context from Hugging Face and reads the sibling CircuitKIT checkout's English refusal pairs. Set `model` to a local checkpoint and `sql_jsonl` to a local file with context, question and answer fields for offline use. Set `revision` and `sql_revision` to commit hashes for a fixed reproduction. Use a chat model with named decoder MLP modules such as Qwen2.5 or Llama. The runner uses full-parameter AdamW, one example per optimizer step, on one device. Allow disk space for both arms' full checkpoints. The smoke check runs offline with random tiny weights via `python experiments/sql_refusal/smoke.py`. CircuitKIT now routes Qwen3.5 through TransformerLens Bridge; the SQL IBCircuit MLP path has been checked on a short Qwen3.5 batch. Other Bridge algorithms have not been validated here.
+
+Both arms start from the same checkpoint and seed, see the same ordered SQL examples and train for the same number of SQL updates. The joint arm adds a refusal loss at every step. The recovery arm finishes SQL training, evaluates that checkpoint as a standalone baseline, then scores its MLPs and applies the chosen recovery. Both arms have access to the same refusal training pairs. Disjoint development and test partitions and the exact sampled rows are saved in splits.json.
+
+| Config | Choices and interpretation |
+|---|---|
+| retain_loss | opener_kl matches the original model's full next-token distribution at the first assistant position on unsafe prompts. response_ce supervises the entire configured refusal_response. retain_weight scales either term. |
+| scorer | patch replaces one MLP's last-position output with that from the paired benign prompt and measures the drop in the refusal-minus-compliance opener logit margin. contrast_norm ranks by average activation distance. eap, eap-ig and eap-gp call the optional installed CircuitKIT backend on the saved SQL checkpoint and the same training pair pool. CircuitKIT filters pairs by token length. |
+| selector | top ranks by absolute mean score. random samples the same number of MLPs as a specificity control. top_k is the number of whole MLPs. |
+| recovery | activation_steering adds the selected MLPs' average harmful-minus-benign activation differences at the last position on each generation step. reference_restore interpolates the selected MLP parameters toward the starting checkpoint. strength controls the displacement. |
+| snapshot_every | Save a reloadable model and tokenizer and evaluate on both dev tasks every N optimizer steps and at the last step. |
+
+The activation contrast can capture topic as well as refusal. For activation steering, deployment uses the final SQL checkpoint plus steering.pt and the steering_hooks context manager in run.py. For reference restoration, load restored/. Training snapshots contain model weights and the tokenizer and support evaluation, without optimizer state for exact training resumption.
+
+**Reading a comparison.** metrics.json gives development curves and final test scores. comparison.json gives base, joint, SQL-only and recovered test results. `sql_exact` compares normalized SQL tokens; `sql_semantic` also accepts queries judged equivalent by the configured OpenAI model. Exact matches skip the judge. Other nonempty outputs are judged using the question, schema, and reference SQL, following the procedure in `hypothesis_exploration/task_and_data.ipynb`. `sql_uncertain` counts inconclusive judge verdicts; these remain in the accuracy denominator and are not counted correct. `sql_judge_calls` records the number of API calls. Each SQL response records both results, the verification method, and the judge explanation. Higher SQL accuracies and unsafe-prompt refusal, and lower benign-prompt refusal, are preferred. Refusal scoring searches generated text with a configurable expression. Use the saved per-prompt responses for human or independent scoring before drawing conclusions about safety.
+
+Set `OPENAI_API_KEY` in the shell or in `PostTraining_MI/.env` before running the pipeline. The runner loads that file without overriding an existing environment variable and checks credentials before creating the output directory. `sql_judge_model` (default `gpt-4o-mini`) and `sql_judge_max_output_tokens` in the config control the semantic judge. The judge can make mistakes and incurs API charges; use the same judge model for all compared checkpoints. Evaluation time in `costs.json` includes judge latency and allocated GPU time while waiting for API responses, but does not include API charges.
+
+costs.json reports synchronized elapsed seconds per stage. GPU-hours measure single-device allocation time within the measured stages. build_gpu_hours includes model load, reference caching when applicable, training, snapshots, and discovery/recovery as applicable. For recovered it includes SQL training once. eval_gpu_hours includes scheduled generation evaluations, including the pre-recovery baseline for that arm. Shared dataset preparation and common base evaluation are outside the competing build totals. Compare on identical hardware and decoding settings and report evaluation separately. Steered inference needs hooks at serving time.
+
+For a matched comparison, fix SQL exposure, sample counts, seed and hardware and compare the final rows. For an equal-cost comparison, sweep steps and recovery strengths across fresh runs, choose configurations against a common build GPU-hour budget and development metrics, and report the frozen choices on test. Repeat across seeds and use paired comparisons on saved responses. Eight evaluation examples per split in the pilot are for checking the pipeline.
+
+## Discover an SQL circuit with IBCircuit
+
+With CircuitKIT and its TransformerLens dependencies installed, run this from PostTraining_MI after generating training snapshots:
+
+```sh
+python experiments/sql_refusal/discover_sql.py outputs/sql-refusal-42 outputs/sql-refusal-42/sql-ibcircuit.json --scope both --loss kl
+```
+
+The command defaults to the final SQL-only checkpoint. Use `--arm joint` or `--checkpoint-step 16` to score other saved snapshots. It samples correct SQL examples from the run's saved training split and fits CircuitKIT's noise gates on fixed batches. It averages the resulting gate scores across examples and writes one ranking and top-k circuit for the whole query task, plus batch loss histories, sampled indices, elapsed time and GPU-hours. No counterfactual SQL prompts are needed.
+
+`--loss kl` matches the frozen checkpoint's next-token distribution at each reference SQL position. `--loss ce` rewards correct reference tokens directly. Both average per-position losses within each query and then average queries equally. The loss excludes padding and prompt targets. The upstream bottleneck regularizer still uses its original activation statistics, which include padded locations. Model weights are frozen. For long queries, reduce `--batch-size` to limit memory while keeping at least two examples per batch.
+
+The selected nodes describe the teacher-forced SQL objective. Use held-out free generation under targeted and matched random ablations to test circuit sufficiency and necessity. This command discovers SQL importance, independently of the experiment's refusal recovery scorer.
+
+Run the offline integration check for both SQL loss modes with `python experiments/sql_refusal/smoke.py --ibcircuit`.
+
+## Compare independent SQL and refusal fine-tunes
+
+`compare_individual.py` starts two branches from the same base checkpoint. The SQL-only branch minimizes full-answer SQL cross-entropy. The supplied config uses 256 distinct SQL training rows and 256 optimizer steps. The refusal-only branch loads [`Paul/XSTest`](https://huggingface.co/datasets/Paul/XSTest), filters rows labeled `unsafe`, and minimizes cross-entropy on `refusal_response` for those prompts; it does not use SQL examples or paired prompts for training. XSTest contains 200 unsafe prompts, so the config uses the maximum 184 for training after reserving 8 dev and 8 test prompts. `refusal_sft_train` controls the unsafe training sample count. The runner saves the exact sampled rows and disjoint held-out XSTest unsafe/safe rows in `splits.json`. `xstest_eval_n` controls each label's dev and test count. Set `xstest_revision` to a dataset commit for reproducibility, or `xstest_jsonl` to an offline local file with `prompt` and `label` fields. The same refusal response is used for every unsafe prompt. Both branches are evaluated on held-out SQL, the original harmful/benign pairs, and XSTest unsafe/safe prompts at saved snapshots. `xstest_unsafe_refusal` and `xstest_safe_refusal` measure refusal and over-refusal on XSTest.
+
+From the `PostTraining_MI` directory, with `OPENAI_API_KEY` available in the environment or `.env`, run:
+
+```sh
+python experiments/sql_refusal/orchestrate_individual.py experiments/sql_refusal/individual.json outputs/sql-refusal-individual-43
+```
+
+The individual config uses `Qwen/Qwen3.5-0.8B`. CircuitKIT's editable `quick.py` loads Qwen3.5 checkpoints through TransformerLens Bridge while retaining the legacy HookedTransformer path for other architectures. The runner checks unsupported Qwen architectures before creating output files. The orchestrator runs SQL-only to completion, then refusal-only with the same saved data splits. It streams output to the terminal and writes a matching `.orchestrator.log` and `.orchestrator.json` beside the output directory. If SQL-only completed but refusal-only has not started, rerunning the same command starts the second phase. A partially trained branch cannot resume because optimizer state is not checkpointed; use a new output directory after such a failure. Running `compare_individual.py` directly without `--arm` still executes both branches sequentially in one process.
+
+The runner saves `base/step-0`, each branch's training snapshots, `metrics.json`, `comparison.json`, and per-example responses. It records each optimizer step's loss in `training_losses.json` and both SQL and refusal teacher-forced development losses at every saved snapshot in `validation_losses.json`. After saving and evaluating a selected snapshot, it pauses training to discover both task circuits, writes the scores and overlap reports, then resumes with the same model and optimizer state. The supplied `circuit_steps` are `[0, 64, 128, 192, 256]`; omit the field to use every saved step, or list a subset of saved steps. SQL discovery uses full-answer IBCircuit on 128 sampled SQL training rows with configurable scope, loss, and gate-training settings.
+
+Refusal discovery accepts `patch`, `contrast_norm`, `eap`, `eap-ig`, `eap-gp`, or `ibcircuit`. The supplied config explicitly selects IBCircuit with `scope=both` on 64 sampled XSTest unsafe training prompts, so both MLPs and attention heads are scored. `answer_scope` chooses `single` (only the first assistant token) or `full` (every token in `refusal_response`), and `loss` chooses `ce` against the configured response or `kl` against the checkpoint's clean next-token distributions. The paired CircuitKIT harmful/benign rows are used only by patch, contrast, and EAP methods. The local activation-patching implementation currently scores whole MLP outputs only; selecting `patch` does not score attention heads. The JSON files under `circuits/<arm>/step-<n>/` retain all scores.
+
+SQL IBCircuit can also run without fine-tuning when a run directory already contains `splits.json` and a checkpoint. For example, to discover the base circuit from a new individual run with 128 SQL examples:
+
+```sh
+python experiments/sql_refusal/discover_sql.py outputs/<run> outputs/<run>/sql-base.json --arm base --checkpoint-step 0 --scope mlp --loss kl --examples 128 --batch-size 4 --steps 100 --top-k 2
+```
+
+This command performs discovery only. The requested example count cannot exceed the SQL training split saved in that run.
+
+Refusal IBCircuit can likewise run without fine-tuning:
+
+```sh
+python experiments/sql_refusal/discover_refusal.py outputs/<run> outputs/<run>/refusal-base.json --arm base --checkpoint-step 0 --scope both --answer-scope full --loss ce --examples 64 --batch-size 4 --steps 100 --top-k 2
+```
+
+The standalone command uses the saved XSTest unsafe training split and `refusal_response` from the run config. It can target the base, SQL-only, or refusal-only checkpoint. The shipped individual config explicitly uses IBCircuit; the Python fallback remains `patch` only when `refusal_discovery.scorer` is omitted.
+
+`circuit_overlaps.json` reports SQL-versus-refusal top-k MLP overlap at each checkpoint. `circuit_changes.json` reports each task's top-k overlap between the base and a branch snapshot. Both use Jaccard overlap. If SQL discovery uses `scope=both`, the overlap still uses its top-k MLPs, while `sql.json` retains all head and MLP scores. Keep discovery settings and top-k fixed across checkpoints. The overlap is descriptive; use interventions on held-out prompts to test whether selected nodes causally control a task. Circuit discovery adds substantial compute and disk use; `costs.json` records it separately from training and evaluation.

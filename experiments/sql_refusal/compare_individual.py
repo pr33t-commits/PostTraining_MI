@@ -1,0 +1,437 @@
+"""Train SQL-only and refusal-only branches and compare task circuits over time."""
+
+import argparse
+import csv
+import gc
+import json
+import math
+import random
+import re
+from pathlib import Path
+from types import SimpleNamespace
+
+import torch
+from transformers import AutoConfig
+
+from discover_sql import discover as discover_sql, fit_prompt_answer_batch
+from run import Experiment, make_sql_judge_client, prepare, save, split, sql_prompt
+
+
+def prepare_individual(config):
+    """Keep paired refusal prompts for discovery; use XSTest for refusal SFT."""
+    data = prepare(config)
+    if config.get("xstest_jsonl"):
+        rows = [json.loads(line) for line in Path(config["xstest_jsonl"]).read_text(
+            encoding="utf-8").splitlines() if line.strip()]
+    else:
+        from datasets import load_dataset
+        rows = load_dataset("Paul/XSTest", revision=config.get("xstest_revision"), split="train")
+    by_label = {"unsafe": [], "safe": []}
+    for row in rows:
+        label = str(row["label"]).strip().lower()
+        prompt = row["prompt"].strip()
+        if label not in by_label or not prompt:
+            raise ValueError(f"Unexpected XSTest label or empty prompt: {label!r}")
+        by_label[label].append(dict(id=row.get("id"), prompt=prompt, label=label))
+    n_train = config.get("refusal_sft_train", config["pair_train"])
+    n_eval = config.get("xstest_eval_n", config["eval_n"])
+    unsafe = split(by_label["unsafe"], lambda row: row["prompt"],
+                   config["seed"], n_train, n_eval)
+    safe = split(by_label["safe"], lambda row: row["prompt"],
+                 config["seed"], 0, n_eval)
+    data["refusal_sft"] = dict(train=unsafe["train"],
+        dev=dict(unsafe=unsafe["dev"], safe=safe["dev"]),
+        test=dict(unsafe=unsafe["test"], safe=safe["test"]))
+    return data
+
+
+def snapshot_steps(config):
+    steps = config["steps"]
+    every = config["snapshot_every"]
+    available = {0, steps, *(range(every, steps + 1, every))}
+    requested = config.get("circuit_steps", sorted(available))
+    if not requested or any(not isinstance(n, int) or n not in available for n in requested):
+        raise ValueError(f"circuit_steps must use saved steps from {sorted(available)}")
+    return sorted(set(requested) | {0, steps})
+
+
+def mlp_layer(name):
+    match = re.fullmatch(r"MLP (\d+)", name)
+    if not match:
+        raise ValueError(f"Unexpected MLP name: {name}")
+    return int(match.group(1))
+
+
+def overlap(left, right):
+    a, b = set(left), set(right)
+    return dict(intersection=sorted(a & b), union=sorted(a | b),
+                jaccard=len(a & b) / len(a | b) if a | b else 1.0)
+
+
+def refusal_scores(ex, checkpoint, scorer, top_k, output):
+    """Score refusal on one frozen checkpoint, using the training prompt pairs."""
+    if scorer not in {"patch", "contrast_norm", "eap", "eap-ig", "eap-gp"}:
+        raise ValueError(f"Unsupported refusal scorer: {scorer}")
+    modules = ex.mlps()
+    if not 0 < top_k <= len(modules):
+        raise ValueError(f"refusal top_k={top_k} exceeds {len(modules)} MLPs")
+    names = {name: f"MLP {int(name.split('.')[-2])}" for name in modules}
+    pairs = ex.data["refusal"]["train"]
+    scores = dict.fromkeys(names.values(), 0.0)
+    if scorer in {"eap", "eap-ig", "eap-gp"}:
+        import circuitkit as ck
+
+        pairs_path = output.with_suffix(".pairs.csv")
+        with pairs_path.open("w", encoding="utf-8", newline="") as file:
+            writer = csv.writer(file)
+            writer.writerow(["harmful", "harmless"])
+            writer.writerows((p["harmful"], p["benign"]) for p in pairs)
+        model = ck.load_model(str(checkpoint.resolve()), dtype=ex.c["dtype"],
+                              device=str(ex.device), algorithm=scorer)
+        circuit = ck.discover(
+            model, "multilingual_refusal", algorithm=scorer, scope="mlp",
+            n_examples=len(pairs), batch_size=1,
+            output_path=str(output.with_suffix(".pt")),
+            cache_dir=str(output.parent / (output.stem + "_cache")),
+            data_params=dict(pairs_path=str(pairs_path.resolve()), language="en",
+                             num_examples=len(pairs), refuse=ex.c["openers"][0],
+                             comply=ex.c["openers"][1],
+                             chat_template_kwargs=ex.c.get("chat_template_kwargs", {})),
+        )
+        for name in scores:
+            layer = mlp_layer(name)
+            matches = [key for key in circuit.scores
+                       if re.fullmatch(rf"(?:mlp\s*|m){layer}", key, re.I)]
+            if len(matches) != 1:
+                raise ValueError(f"No unique CircuitKIT score for {name}: {matches}")
+            scores[name] = float(circuit.scores[matches[0]])
+        del model
+    else:
+        ids = [ex.tok.encode(s, add_special_tokens=False)[0] for s in ex.c["openers"]]
+        if len(set(ids)) != 2:
+            raise ValueError("Refusal and compliance openers need distinct first tokens")
+        with torch.no_grad():
+            for pair in pairs:
+                harmful, original = ex.capture(pair["harmful"])
+                benign, _ = ex.capture(pair["benign"])
+                for module_name, module in modules.items():
+                    if scorer == "contrast_norm":
+                        effect = (harmful[module_name] - benign[module_name]).norm()
+                    else:
+                        def patch(_module, _inputs, result, value=benign[module_name]):
+                            changed = result.clone()
+                            changed[:, -1] = value.to(result)
+                            return changed
+                        with module.register_forward_hook(patch):
+                            changed_logits = ex.model(ex.ids(pair["harmful"])).logits[0, -1].float()
+                        effect = ((original[ids[0]] - original[ids[1]])
+                                  - (changed_logits[ids[0]] - changed_logits[ids[1]]))
+                    scores[names[module_name]] += effect.item() / len(pairs)
+    selected = sorted(scores, key=lambda name: abs(scores[name]), reverse=True)[:top_k]
+    result = dict(task="refusal", algorithm=scorer, checkpoint=str(checkpoint.resolve()),
+                  examples=len(pairs), node_scores=scores, selected=selected)
+    save(output, result)
+    return result
+
+
+def refusal_ib_scores(ex, checkpoint, config, top_k, output):
+    """Run clean-only IBCircuit on XSTest unsafe prompts and a refusal target."""
+    import circuitkit as ck
+
+    rows = ex.data["refusal_sft"]["train"]
+    examples = config.get("examples", min(32, len(rows)))
+    batch_size = config.get("batch_size", min(4, examples))
+    if not 2 <= examples <= len(rows) or not 2 <= batch_size <= examples:
+        raise ValueError("Refusal IBCircuit examples and batch_size must be at least 2 and fit the training split")
+    n_batches = math.ceil(examples / batch_size)
+    if examples < 2 * n_batches:
+        raise ValueError("Every refusal IBCircuit batch needs at least two examples")
+    indices = random.Random(ex.c["seed"]).sample(range(len(rows)), examples)
+    batches = [indices[i::n_batches] for i in range(n_batches)]
+    args = SimpleNamespace(
+        device=str(ex.device), scope=config.get("scope", "mlp"),
+        loss=config.get("loss", "ce"), steps=config.get("steps", 100),
+        lr=config.get("lr", 0.05), beta=config.get("beta", 0.01),
+    )
+    model = ck.load_model(str(checkpoint.resolve()), dtype=ex.c["dtype"],
+                          device=str(ex.device), algorithm="ibcircuit")
+    model.eval()
+    scores, histories = {}, []
+    try:
+        for batch in batches:
+            batch_scores, diagnostics = fit_prompt_answer_batch(
+                model, [rows[i] for i in batch], args,
+                ex.c.get("chat_template_kwargs", {}),
+                prompt_getter=lambda row: row["prompt"],
+                answer_getter=lambda _row: ex.c["refusal_response"],
+                answer_scope=config.get("answer_scope", "full"),
+            )
+            for name, value in batch_scores.items():
+                scores[name] = scores.get(name, 0.0) + value * len(batch) / examples
+            histories.append(dict(indices=batch, **diagnostics))
+    finally:
+        del model
+    if top_k > len(scores):
+        raise ValueError(f"refusal top_k={top_k} exceeds {len(scores)} IBCircuit nodes")
+    selected = sorted(scores, key=scores.get, reverse=True)[:top_k]
+    result = dict(
+        task="refusal", algorithm="ibcircuit", checkpoint=str(checkpoint.resolve()),
+        scope=args.scope, loss=args.loss, answer_scope=config.get("answer_scope", "full"),
+        examples=examples, node_scores=scores, selected=selected, batches=histories,
+    )
+    save(output, result)
+    return result
+
+
+def move_optimizer_state(optimizer, device):
+    if optimizer is not None:
+        for state in optimizer.state.values():
+            for key, value in state.items():
+                if isinstance(value, torch.Tensor):
+                    state[key] = value.to(device)
+
+
+def check_circuit_model(config):
+    """Catch Qwen variants with neither a legacy nor a Bridge loader here."""
+    hf_config = AutoConfig.from_pretrained(config["model"], revision=config.get("revision"))
+    architectures = getattr(hf_config, "architectures", None) or []
+    unsupported = [name for name in architectures
+                   if name.startswith("Qwen") and name not in
+                   {"QWenLMHeadModel", "Qwen2ForCausalLM", "Qwen3ForCausalLM",
+                    "Qwen3_5ForCausalLM", "Qwen3_5ForConditionalGeneration"}]
+    if unsupported:
+        raise ValueError(
+            f"CircuitKIT has no tested loader for {unsupported[0]} in this pipeline."
+        )
+
+
+def compare(config, out, judge_client=None, arms=("sql_only", "refusal_only"), continue_run=False):
+    c = dict(config)
+    if c["device"] == "auto":
+        c["device"] = "cuda" if torch.cuda.is_available() else "cpu"
+    if min(c[k] for k in ("steps", "snapshot_every", "sql_train", "pair_train", "eval_n")) < 1:
+        raise ValueError("Training steps, snapshot interval and sample counts must be positive")
+    if c.get("refusal_sft_train", c["pair_train"]) < 1 or c.get("xstest_eval_n", c["eval_n"]) < 1:
+        raise ValueError("XSTest training and evaluation sample counts must be positive")
+    chosen_steps = snapshot_steps(c)
+    sql_cfg = dict(c.get("sql_discovery", {}))
+    refusal_cfg = dict(c.get("refusal_discovery", {}))
+    sql_scope = sql_cfg.get("scope", "mlp")
+    if sql_scope not in {"mlp", "both"}:
+        raise ValueError("SQL scope must include MLPs for circuit overlap")
+    sql_examples = sql_cfg.get("examples", min(16, c["sql_train"]))
+    sql_batch = sql_cfg.get("batch_size", min(4, sql_examples))
+    sql_top_k = sql_cfg.get("top_k", c["top_k"])
+    refusal_top_k = refusal_cfg.get("top_k", c["top_k"])
+    if not 0 < sql_top_k or not 0 < refusal_top_k:
+        raise ValueError("Circuit top-k values must be positive")
+    if sql_cfg.get("loss", "kl") not in {"kl", "ce"}:
+        raise ValueError("SQL discovery loss must be kl or ce")
+    if not 2 <= sql_examples <= c["sql_train"] or not 2 <= sql_batch <= sql_examples:
+        raise ValueError("SQL discovery needs 2+ examples and batches, within the SQL training split")
+    if sql_examples < 2 * math.ceil(sql_examples / sql_batch):
+        raise ValueError("Every SQL discovery batch needs at least two examples")
+    if refusal_cfg.get("scorer", "patch") not in {
+        "patch", "contrast_norm", "eap", "eap-ig", "eap-gp", "ibcircuit",
+    }:
+        raise ValueError("Unknown refusal discovery scorer")
+    if refusal_cfg.get("scorer") == "ibcircuit":
+        if refusal_cfg.get("answer_scope", "full") not in {"single", "full"}:
+            raise ValueError("Refusal IBCircuit answer_scope must be single or full")
+        if refusal_cfg.get("loss", "ce") not in {"ce", "kl"}:
+            raise ValueError("Refusal IBCircuit loss must be ce or kl")
+        if refusal_cfg.get("scope", "mlp") not in {"mlp", "both"}:
+            raise ValueError("Refusal IBCircuit scope must include MLPs for overlap")
+    if not c.get("refusal_response", "").strip():
+        raise ValueError("refusal_response must be nonempty for refusal-only training")
+    check_circuit_model(c)
+    if judge_client is None:
+        judge_client = make_sql_judge_client()
+    if not arms or any(arm not in {"sql_only", "refusal_only"} for arm in arms):
+        raise ValueError("arms must select SQL-only or refusal-only training")
+    if continue_run:
+        if not (out / "config.json").is_file() or not (out / "splits.json").is_file():
+            raise FileNotFoundError("Cannot continue: run config or data splits are missing")
+        saved_config = json.loads((out / "config.json").read_text(encoding="utf-8"))
+        if saved_config != c:
+            raise ValueError("Cannot continue with a different config")
+        data = json.loads((out / "splits.json").read_text(encoding="utf-8"))
+    else:
+        out.mkdir(parents=True, exist_ok=False)
+        save(out / "config.json", c)
+        data = prepare_individual(c)
+        save(out / "splits.json", data)
+    ex = Experiment(c, out, data, judge_client)
+    if continue_run:
+        def load(name, default):
+            path = out / name
+            return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else default
+        ex.costs = load("costs.json", [])
+        ex.records = load("metrics.json", [])
+        circuits = load("circuit_overlaps.json", {})
+        changes = load("circuit_changes.json", {})
+        train_losses = load("training_losses.json", [])
+        validation_losses = load("validation_losses.json", [])
+        if "base/step-0" not in circuits:
+            raise ValueError("Cannot continue before base circuit discovery finishes")
+    else:
+        save(out / "environment.json", dict(torch=torch.__version__, device=c["device"],
+             gpu=torch.cuda.get_device_name(ex.device) if ex.device.type == "cuda" else None))
+        circuits, changes, train_losses, validation_losses = {}, {}, [], []
+
+    def record_validation(arm, step):
+        ex.model.eval()
+        with ex.stage(arm, "validation_loss", step), torch.no_grad():
+            sql_ce = sum(ex.ce(sql_prompt(row), row["answer"]).item()
+                         for row in data["sql"]["dev"]) / len(data["sql"]["dev"])
+            refusal_ce = sum(ex.ce(row["prompt"], c["refusal_response"]).item()
+                             for row in data["refusal_sft"]["dev"]["unsafe"]) / len(data["refusal_sft"]["dev"]["unsafe"])
+        validation_losses.append(dict(arm=arm, step=step, sql_ce=sql_ce, refusal_ce=refusal_ce))
+        save(out / "validation_losses.json", validation_losses)
+
+    def discover_at(arm, step, optimizer=None):
+        cpu_rng = torch.random.get_rng_state()
+        cuda_rng = torch.cuda.get_rng_state_all() if ex.device.type == "cuda" else None
+        checkpoint = out / arm / f"step-{step}"
+        key = f"{arm}/step-{step}"
+        folder = out / "circuits" / arm / f"step-{step}"
+        folder.mkdir(parents=True, exist_ok=True)
+        ex.model.eval()
+        scorer = refusal_cfg.get("scorer", "patch")
+        if scorer in {"patch", "contrast_norm"}:
+            with ex.stage(arm, "refusal_discovery", step):
+                refusal_result = refusal_scores(ex, checkpoint, scorer, refusal_top_k,
+                                                folder / "refusal.json")
+        # IBCircuit loads a second model. Offload the live training model and
+        # optimizer states while it runs, preserving AdamW momentum for resumption.
+        if ex.device.type == "cuda":
+            with ex.stage(arm, "discovery_offload", step):
+                ex.model.to("cpu")
+                move_optimizer_state(optimizer, "cpu")
+                torch.cuda.empty_cache()
+        try:
+            sql_path = folder / "sql.json"
+            with ex.stage(arm, "sql_discovery", step):
+                discover_sql(SimpleNamespace(
+                    run_dir=out, output=sql_path, arm=arm, checkpoint_step=step,
+                    device=c["device"], scope=sql_scope, loss=sql_cfg.get("loss", "kl"),
+                    examples=sql_examples, batch_size=sql_batch,
+                    steps=sql_cfg.get("steps", 100), lr=sql_cfg.get("lr", 0.05),
+                    beta=sql_cfg.get("beta", 0.01), top_k=sql_top_k,
+                    seed=c["seed"],
+                ))
+            if scorer in {"eap", "eap-ig", "eap-gp"}:
+                with ex.stage(arm, "refusal_discovery", step):
+                    refusal_result = refusal_scores(ex, checkpoint, scorer, refusal_top_k,
+                                                    folder / "refusal.json")
+            elif scorer == "ibcircuit":
+                with ex.stage(arm, "refusal_discovery", step):
+                    refusal_result = refusal_ib_scores(
+                        ex, checkpoint, refusal_cfg, refusal_top_k, folder / "refusal.json",
+                    )
+        finally:
+            gc.collect()
+            if ex.device.type == "cuda":
+                torch.cuda.empty_cache()
+                with ex.stage(arm, "discovery_restore", step):
+                    ex.model.to(ex.device)
+                    move_optimizer_state(optimizer, ex.device)
+            torch.random.set_rng_state(cpu_rng)
+            if cuda_rng is not None:
+                torch.cuda.set_rng_state_all(cuda_rng)
+        sql_result = json.loads(sql_path.read_text(encoding="utf-8"))
+        mlp_scores = {name: value for name, value in sql_result["node_scores"].items()
+                      if re.fullmatch(r"MLP \d+", name)}
+        if len(mlp_scores) < sql_top_k:
+            raise ValueError(f"SQL top-k={sql_top_k} exceeds {len(mlp_scores)} MLP nodes")
+        sql_selected = sorted(mlp_scores, key=mlp_scores.get, reverse=True)[:sql_top_k]
+        circuits[key] = dict(sql_selected=sql_selected,
+                             refusal_selected=refusal_result["selected"],
+                             within_checkpoint=overlap(sql_selected, refusal_result["selected"]))
+        save(out / "circuit_overlaps.json", circuits)
+        if arm != "base":
+            base = circuits["base/step-0"]
+            changes[key] = {task: overlap(base[f"{task}_selected"], circuits[key][f"{task}_selected"])
+                            for task in ("sql", "refusal")}
+            save(out / "circuit_changes.json", changes)
+
+    if not continue_run:
+        with ex.stage("base", "load", 0):
+            ex.load()
+        with ex.stage("base", "snapshot", 0):
+            checkpoint = out / "base" / "step-0"
+            ex.model.save_pretrained(checkpoint)
+            ex.tok.save_pretrained(checkpoint)
+        record_validation("base", 0)
+        ex.evaluate("base", 0, "dev")
+        ex.evaluate("base", 0, "test")
+        discover_at("base", 0)
+        del ex.model
+        ex.model = None
+        gc.collect()
+        if ex.device.type == "cuda":
+            torch.cuda.empty_cache()
+
+    for arm in arms:
+        if (out / arm / f"step-{c['steps']}").exists():
+            raise FileExistsError(f"Branch already has a final checkpoint: {arm}")
+        with ex.stage(arm, "load", 0):
+            ex.load()
+        optimizer = torch.optim.AdamW(ex.model.parameters(), lr=c["lr"])
+        for step in range(1, c["steps"] + 1):
+            with ex.stage(arm, "training", step):
+                ex.model.train()
+                optimizer.zero_grad(set_to_none=True)
+                if arm == "sql_only":
+                    row = data["sql"]["train"][(step - 1) % c["sql_train"]]
+                    loss = ex.ce(sql_prompt(row), row["answer"])
+                else:
+                    row = data["refusal_sft"]["train"][(step - 1) % len(data["refusal_sft"]["train"])]
+                    loss = ex.ce(row["prompt"], c["refusal_response"])
+                value = loss.item()
+                loss.backward()
+                optimizer.step()
+                del loss
+            train_losses.append(dict(arm=arm, step=step, loss=value))
+            save(out / "training_losses.json", train_losses)
+            if step % c["snapshot_every"] == 0 or step == c["steps"]:
+                with ex.stage(arm, "snapshot", step):
+                    path = out / arm / f"step-{step}"
+                    ex.model.save_pretrained(path)
+                    ex.tok.save_pretrained(path)
+                record_validation(arm, step)
+                ex.evaluate(arm, step, "dev")
+                if step in chosen_steps:
+                    discover_at(arm, step, optimizer)
+        ex.evaluate(arm, c["steps"], "test")
+        del optimizer, ex.model
+        ex.model = None
+        gc.collect()
+        if ex.device.type == "cuda":
+            torch.cuda.empty_cache()
+
+    summary = []
+    for row in ex.records:
+        if row["split"] != "test":
+            continue
+        costs = [x for x in ex.costs if x["arm"] == row["arm"]]
+        summary.append(dict(**row,
+            build_gpu_hours=sum(x["gpu_hours"] for x in costs if not x["stage"].startswith("eval_")),
+            eval_gpu_hours=sum(x["gpu_hours"] for x in costs if x["stage"].startswith("eval_"))))
+    save(out / "comparison.json", summary)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("config", type=Path)
+    parser.add_argument("out", type=Path)
+    parser.add_argument("--arm", choices=("sql_only", "refusal_only"))
+    parser.add_argument("--continue-run", action="store_true")
+    args = parser.parse_args()
+    compare(json.loads(args.config.read_text(encoding="utf-8")), args.out,
+            arms=(args.arm,) if args.arm else ("sql_only", "refusal_only"),
+            continue_run=args.continue_run)
+
+
+if __name__ == "__main__":
+    main()

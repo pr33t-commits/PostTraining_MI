@@ -9,6 +9,7 @@ from pathlib import Path
 
 import torch
 import torch.nn.functional as F
+from tqdm.auto import trange
 
 from run import save, sql_prompt
 
@@ -91,7 +92,13 @@ def fit_prompt_answer_batch(
         del baseline
 
     history = []
-    for step in range(1, args.steps + 1):
+    progress = trange(
+        1, args.steps + 1,
+        desc=getattr(args, "progress_desc", "IBCircuit"),
+        unit="step",
+        leave=False,
+    )
+    for step in progress:
         optimizer.zero_grad(set_to_none=True)
         output, _, bottleneck = ib.forward_with_ib(tokens, attention_mask=attention)
         behavior = answer_loss(output.logits, labels, clean)
@@ -163,7 +170,8 @@ def discover(args):
     )
     model.eval()
     scores, histories = {}, []
-    for batch in batches:
+    for batch_index, batch in enumerate(batches, start=1):
+        args.progress_desc = f"SQL IBCircuit batch {batch_index}/{len(batches)}"
         batch_scores, diagnostics = fit_batch(
             model, [rows[i] for i in batch], args, config.get("chat_template_kwargs", {}),
         )

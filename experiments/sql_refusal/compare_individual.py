@@ -158,7 +158,8 @@ def refusal_ib_scores(ex, checkpoint, config, top_k, output):
     model.eval()
     scores, histories = {}, []
     try:
-        for batch in batches:
+        for batch_index, batch in enumerate(batches, start=1):
+            args.progress_desc = f"Refusal IBCircuit batch {batch_index}/{len(batches)}"
             batch_scores, diagnostics = fit_prompt_answer_batch(
                 model, [rows[i] for i in batch], args,
                 ex.c.get("chat_template_kwargs", {}),

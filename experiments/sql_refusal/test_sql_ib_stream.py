@@ -11,7 +11,9 @@ from circuitkit.backends.ibcircuit.model_wrapper import IBHookedTransformer
 from transformer_lens import HookedTransformer, HookedTransformerConfig
 
 from sql_ib_stream import (backward_chunks, forward_kwargs, generate_trajectories,
-                           pack_sample, prepare_teacher, projected_forward, fit_generated_batch)
+                           pack_sample, prepare_teacher, projected_forward, fit_generated_batch,
+                           trained_node_scores)
+from qwen35_bridge_compat import install_qwen35_bridge_compat
 
 
 def tokenizer():
@@ -35,7 +37,7 @@ class StreamTests(unittest.TestCase):
     def setUpClass(cls):
         torch.set_num_threads(1)
 
-    def check_model(self, model):
+    def check_model(self, model, expect_inactive_heads=False):
         prompts = [[2, 3, 4], [5, 6]]
         samples = [[[7, 8, 9, 10, 11, 12, 1], [4, 1]], [[8, 9, 1], [7, 8, 9, 10, 1]]]
         for scope in ("mlp", "heads", "both"):
@@ -57,7 +59,12 @@ class StreamTests(unittest.TestCase):
                 (loss + 0.01 * compression / len(samples)).backward()
                 loss_value += float(loss.detach())
                 comp_value += float(compression.detach()) / len(samples)
-            grads = [p.grad.clone() for p in ref.get_trainable_parameters()]
+            grads = [p.grad.clone() if p.grad is not None else None
+                     for p in ref.get_trainable_parameters()]
+            scores, inactive = trained_node_scores(ref)
+            self.assertTrue(all(name not in scores for name in inactive))
+            if expect_inactive_heads and scope in ("heads", "both"):
+                self.assertTrue(any(name.startswith("A0.") for name in inactive))
             torch.nn.utils.clip_grad_norm_(ref.get_trainable_parameters(), 1.0)
             opt.step()
             updated = [p.detach().clone() for p in ref.get_trainable_parameters()]
@@ -74,7 +81,10 @@ class StreamTests(unittest.TestCase):
                 self.assertAlmostEqual(behavior, loss_value, places=6)
                 self.assertAlmostEqual(compression, comp_value, places=6)
                 for p, grad in zip(ib.get_trainable_parameters(), grads):
-                    torch.testing.assert_close(p.grad, grad, atol=2e-7, rtol=2e-4)
+                    if grad is None:
+                        self.assertIsNone(p.grad)
+                    else:
+                        torch.testing.assert_close(p.grad, grad, atol=2e-7, rtol=2e-4)
                 torch.nn.utils.clip_grad_norm_(ib.get_trainable_parameters(), 1.0)
                 opt.step()
                 for p, value in zip(ib.get_trainable_parameters(), updated):
@@ -100,15 +110,9 @@ class StreamTests(unittest.TestCase):
             Qwen3_5ForCausalLM(config).save_pretrained(tmp)
             tokenizer().save_pretrained(tmp)
             model = TransformerBridge.boot_transformers(tmp, device="cpu", dtype=torch.float32)
-            # A dependency mismatch can break the unmodified clean forward.
-            # Keep this explicit rather than applying test-only backend patches.
-            try:
-                model(torch.tensor([[2, 3], [4, 5]]), use_cache=False)
-            except AttributeError as exc:
-                if "causal_conv1d_fn" in str(exc) and "linear_attention" in layer_types:
-                    self.skipTest(f"Installed Qwen3.5 hybrid Bridge fails clean forward: {exc}")
-                raise
-            self.check_model(model.eval())
+            install_qwen35_bridge_compat()
+            model(torch.tensor([[2, 3], [4, 5]]), use_cache=False)
+            self.check_model(model.eval(), expect_inactive_heads="linear_attention" in layer_types)
 
     def test_qwen35_bridge_equivalence(self):
         self.check_qwen35(["full_attention", "full_attention"])

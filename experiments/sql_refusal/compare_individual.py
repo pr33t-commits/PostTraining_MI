@@ -14,7 +14,10 @@ import torch
 from transformers import AutoConfig
 
 from discover_sql import discover as discover_sql, fit_prompt_answer_batch
+from qwen35_bridge_compat import install_qwen35_bridge_compat
 from run import Experiment, make_sql_judge_client, prepare, save, split, sql_prompt
+
+install_qwen35_bridge_compat()
 
 
 def prepare_individual(config):

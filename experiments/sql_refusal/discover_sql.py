@@ -109,9 +109,11 @@ def fit_prompt_answer_batch(
         torch.nn.utils.clip_grad_norm_(ib.get_trainable_parameters(), 1.0, error_if_nonfinite=True)
         optimizer.step()
         history.append(dict(step=step, behavior=behavior.item(), bottleneck=bottleneck.item()))
-    return ib.extract_node_scores(), dict(
+    from sql_ib_stream import trained_node_scores
+    scores, inactive = trained_node_scores(ib)
+    return scores, dict(
         examples=len(rows), answer_tokens=int(labels.ne(-100).sum()),
-        baseline_ce=baseline_ce, history=history,
+        baseline_ce=baseline_ce, history=history, inactive_nodes=inactive,
     )
 
 
@@ -166,6 +168,8 @@ def discover(args):
         raise FileNotFoundError(f"No saved checkpoint at {checkpoint}")
     if args.output.exists():
         raise FileExistsError(args.output)
+    from qwen35_bridge_compat import install_qwen35_bridge_compat
+    install_qwen35_bridge_compat()
     import circuitkit as ck
 
     torch.manual_seed(args.seed)

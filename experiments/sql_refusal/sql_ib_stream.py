@@ -153,6 +153,24 @@ def backward_chunks(model, ib, prompts, prepared, chunk_size, beta):
     return behavior_value, compression_value
 
 
+def trained_node_scores(ib):
+    """Exclude nodes whose CircuitKIT hook never participated in backprop."""
+    scores = ib.extract_node_scores()
+    inactive = []
+    for layer, weight in enumerate(ib.attn_ib_weights):
+        if weight.grad is None:
+            names = [f"A{layer}.{head}" for head in range(ib.n_heads)]
+            inactive.extend(names)
+            for name in names:
+                scores.pop(name, None)
+    for layer, weight in enumerate(ib.mlp_ib_weights):
+        if weight.grad is None:
+            name = f"MLP {layer}"
+            inactive.append(name)
+            scores.pop(name, None)
+    return scores, inactive
+
+
 def fit_generated_batch(model, rows, args, template_kwargs, prompt_getter):
     from circuitkit.backends.ibcircuit.model_wrapper import IBHookedTransformer
     from tqdm.auto import trange
@@ -181,12 +199,13 @@ def fit_generated_batch(model, rows, args, template_kwargs, prompt_getter):
         optimizer.step()
         history.append(dict(step=step, behavior=behavior, bottleneck=compression))
     eos = model.tokenizer.eos_token_id
-    return ib.extract_node_scores(), dict(
+    scores, inactive = trained_node_scores(ib)
+    return scores, dict(
         examples=len(rows), answer_tokens=sum(len(r) for sample in samples for r in sample),
         baseline_ce=baseline_ce, history=history,
         generation=dict(max_new_tokens=args.max_new_tokens, temperature=args.temperature,
                         num_samples=args.num_samples, seed=args.seed),
-        max_tokens=args.max_tokens, activation_offload=gpu,
+        max_tokens=args.max_tokens, activation_offload=gpu, inactive_nodes=inactive,
         trajectories=[[dict(token_ids=r, length=len(r), termination="eos" if r[-1] == eos else "cap")
                        for r in sample] for sample in samples],
         peak_cuda_memory_bytes=torch.cuda.max_memory_allocated(args.device) if gpu else None,

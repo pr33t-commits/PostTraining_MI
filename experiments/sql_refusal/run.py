@@ -50,7 +50,9 @@ def make_sql_judge_client():
 
 
 def save(path, value):
-    path.write_text(json.dumps(value, indent=2, ensure_ascii=False), encoding="utf-8")
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(json.dumps(value, indent=2, ensure_ascii=False), encoding="utf-8")
+    temporary.replace(path)
 
 
 def split(rows, key, seed, train_count, eval_count):

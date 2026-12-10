@@ -25,16 +25,11 @@ def orchestrate(config_path, out):
     config_path, out = config_path.resolve(), out.resolve()
     config = json.loads(config_path.read_text(encoding="utf-8"))
     steps = config["steps"]
-    if out.exists() and not complete(out, "sql_only", steps):
-        raise RuntimeError(f"Existing run is incomplete before SQL-only finished: {out}. "
-                           "Use a new output directory; optimizer state is not saved for resumption.")
-    if out.exists() and (out / "refusal_only").exists() and not complete(out, "refusal_only", steps):
-        raise RuntimeError(f"Existing refusal-only branch is incomplete: {out}. "
-                           "Use a new output directory; optimizer state is not saved for resumption.")
-    if out.exists() and complete(out, "refusal_only", steps):
+    if out.exists() and complete(out, "refusal_only", steps) and (out / "comparison.json").is_file():
         print(f"Both branches already completed: {out}", flush=True)
         return
-    phases = ["refusal_only"] if out.exists() else ["sql_only", "refusal_only"]
+    phases = (["refusal_only"] if complete(out, "sql_only", steps)
+              else ["sql_only", "refusal_only"])
     out.parent.mkdir(parents=True, exist_ok=True)
     log_path = out.parent / f"{out.name}.orchestrator.log"
     status_path = out.parent / f"{out.name}.orchestrator.json"
@@ -43,7 +38,7 @@ def orchestrate(config_path, out):
     with log_path.open("a", encoding="utf-8") as log:
         for arm in phases:
             command = [sys.executable, "-u", str(script), str(config_path), str(out), "--arm", arm]
-            if arm == "refusal_only":
+            if out.exists():
                 command.append("--continue-run")
             phase = dict(arm=arm, started=stamp(), state="running")
             status["phases"].append(phase)

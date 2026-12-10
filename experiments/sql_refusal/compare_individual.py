@@ -11,7 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import torch
-from transformers import AutoConfig
+from transformers import AutoConfig, AutoModelForCausalLM
 
 from discover_sql import discover as discover_sql, fit_prompt_answer_batch
 from qwen35_bridge_compat import install_qwen35_bridge_compat
@@ -159,9 +159,17 @@ def refusal_ib_scores(ex, checkpoint, config, top_k, output):
     model = ck.load_model(str(checkpoint.resolve()), dtype=ex.c["dtype"],
                           device=str(ex.device), algorithm="ibcircuit")
     model.eval()
-    scores, histories = {}, []
+    progress_path = output.with_suffix(".progress.json")
+    if progress_path.is_file():
+        progress = json.loads(progress_path.read_text(encoding="utf-8"))
+        if progress["indices"] != indices:
+            raise ValueError(f"Refusal discovery progress uses different examples: {progress_path}")
+        scores, histories = progress["node_scores"], progress["batches"]
+    else:
+        scores, histories = {}, []
     try:
-        for batch_index, batch in enumerate(batches, start=1):
+        for batch_index, batch in enumerate(batches[len(histories):], start=len(histories) + 1):
+            torch.manual_seed(ex.c["seed"] + batch_index)
             args.progress_desc = f"Refusal IBCircuit batch {batch_index}/{len(batches)}"
             batch_scores, diagnostics = fit_prompt_answer_batch(
                 model, [rows[i] for i in batch], args,
@@ -173,6 +181,7 @@ def refusal_ib_scores(ex, checkpoint, config, top_k, output):
             for name, value in batch_scores.items():
                 scores[name] = scores.get(name, 0.0) + value * len(batch) / examples
             histories.append(dict(indices=batch, **diagnostics))
+            save(progress_path, dict(indices=indices, node_scores=scores, batches=histories))
     finally:
         del model
     if top_k > len(scores):
@@ -193,6 +202,27 @@ def move_optimizer_state(optimizer, device):
             for key, value in state.items():
                 if isinstance(value, torch.Tensor):
                     state[key] = value.to(device)
+
+
+def save_training_state(checkpoint, optimizer, step):
+    """The final rename marks a snapshot safe to resume from."""
+    target = checkpoint / "training_state.pt"
+    temporary = checkpoint / "training_state.pt.tmp"
+    torch.save(dict(step=step, optimizer=optimizer.state_dict(),
+                    cpu_rng=torch.random.get_rng_state(),
+                    cuda_rng=torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None),
+               temporary)
+    temporary.replace(target)
+
+
+def load_training_state(checkpoint, optimizer, device):
+    state = torch.load(checkpoint / "training_state.pt", map_location="cpu", weights_only=False)
+    optimizer.load_state_dict(state["optimizer"])
+    move_optimizer_state(optimizer, device)
+    torch.random.set_rng_state(state["cpu_rng"])
+    if state["cuda_rng"] is not None and torch.cuda.is_available():
+        torch.cuda.set_rng_state_all(state["cuda_rng"])
+    return state["step"]
 
 
 def check_circuit_model(config):
@@ -276,14 +306,14 @@ def compare(config, out, judge_client=None, arms=("sql_only", "refusal_only"), c
         changes = load("circuit_changes.json", {})
         train_losses = load("training_losses.json", [])
         validation_losses = load("validation_losses.json", [])
-        if "base/step-0" not in circuits:
-            raise ValueError("Cannot continue before base circuit discovery finishes")
     else:
         save(out / "environment.json", dict(torch=torch.__version__, device=c["device"],
              gpu=torch.cuda.get_device_name(ex.device) if ex.device.type == "cuda" else None))
         circuits, changes, train_losses, validation_losses = {}, {}, [], []
 
     def record_validation(arm, step):
+        if any(row["arm"] == arm and row["step"] == step for row in validation_losses):
+            return
         ex.model.eval()
         with ex.stage(arm, "validation_loss", step), torch.no_grad():
             sql_ce = sum(ex.ce(sql_prompt(row), row["answer"]).item()
@@ -292,6 +322,17 @@ def compare(config, out, judge_client=None, arms=("sql_only", "refusal_only"), c
                              for row in data["refusal_sft"]["dev"]["unsafe"]) / len(data["refusal_sft"]["dev"]["unsafe"])
         validation_losses.append(dict(arm=arm, step=step, sql_ce=sql_ce, refusal_ce=refusal_ce))
         save(out / "validation_losses.json", validation_losses)
+
+    def evaluate_once(arm, step, part):
+        response = out / f"{arm}-{step}-{part}-responses.json"
+        existing = [row for row in ex.records if row["arm"] == arm and row["step"] == step
+                    and row["split"] == part]
+        if existing and response.is_file():
+            return
+        if existing:
+            ex.records = [row for row in ex.records if row not in existing]
+            save(out / "metrics.json", ex.records)
+        ex.evaluate(arm, step, part)
 
     def discover_at(arm, step, optimizer=None):
         cpu_rng = torch.random.get_rng_state()
@@ -302,10 +343,12 @@ def compare(config, out, judge_client=None, arms=("sql_only", "refusal_only"), c
         folder.mkdir(parents=True, exist_ok=True)
         ex.model.eval()
         scorer = refusal_cfg.get("scorer", "patch")
-        if scorer in {"patch", "contrast_norm"}:
+        refusal_path = folder / "refusal.json"
+        sql_path = folder / "sql.json"
+        if scorer in {"patch", "contrast_norm"} and not refusal_path.is_file():
             with ex.stage(arm, "refusal_discovery", step):
                 refusal_result = refusal_scores(ex, checkpoint, scorer, refusal_top_k,
-                                                folder / "refusal.json")
+                                                refusal_path)
         # IBCircuit loads a second model. Offload the live training model and
         # optimizer states while it runs, preserving AdamW momentum for resumption.
         if ex.device.type == "cuda":
@@ -314,9 +357,9 @@ def compare(config, out, judge_client=None, arms=("sql_only", "refusal_only"), c
                 move_optimizer_state(optimizer, "cpu")
                 torch.cuda.empty_cache()
         try:
-            sql_path = folder / "sql.json"
-            with ex.stage(arm, "sql_discovery", step):
-                discover_sql(SimpleNamespace(
+            if not sql_path.is_file():
+                with ex.stage(arm, "sql_discovery", step):
+                    discover_sql(SimpleNamespace(
                     run_dir=out, output=sql_path, arm=arm, checkpoint_step=step,
                     device=c["device"], scope=sql_scope, loss=sql_cfg.get("loss", "kl"),
                     examples=sql_examples, batch_size=sql_batch,
@@ -327,15 +370,15 @@ def compare(config, out, judge_client=None, arms=("sql_only", "refusal_only"), c
                     temperature=sql_cfg.get("temperature", 1.0),
                     num_samples=sql_cfg.get("num_samples", 1),
                     seed=c["seed"],
-                ))
-            if scorer in {"eap", "eap-ig", "eap-gp"}:
+                    ))
+            if scorer in {"eap", "eap-ig", "eap-gp"} and not refusal_path.is_file():
                 with ex.stage(arm, "refusal_discovery", step):
                     refusal_result = refusal_scores(ex, checkpoint, scorer, refusal_top_k,
-                                                    folder / "refusal.json")
-            elif scorer == "ibcircuit":
+                                                    refusal_path)
+            elif scorer == "ibcircuit" and not refusal_path.is_file():
                 with ex.stage(arm, "refusal_discovery", step):
                     refusal_result = refusal_ib_scores(
-                        ex, checkpoint, refusal_cfg, refusal_top_k, folder / "refusal.json",
+                        ex, checkpoint, refusal_cfg, refusal_top_k, refusal_path,
                     )
         finally:
             gc.collect()
@@ -348,6 +391,7 @@ def compare(config, out, judge_client=None, arms=("sql_only", "refusal_only"), c
             if cuda_rng is not None:
                 torch.cuda.set_rng_state_all(cuda_rng)
         sql_result = json.loads(sql_path.read_text(encoding="utf-8"))
+        refusal_result = json.loads(refusal_path.read_text(encoding="utf-8"))
         mlp_scores = {name: value for name, value in sql_result["node_scores"].items()
                       if re.fullmatch(r"MLP \d+", name)}
         if len(mlp_scores) < sql_top_k:
@@ -363,16 +407,29 @@ def compare(config, out, judge_client=None, arms=("sql_only", "refusal_only"), c
                             for task in ("sql", "refusal")}
             save(out / "circuit_changes.json", changes)
 
-    if not continue_run:
+    if "base/step-0" not in circuits or not all(
+        (out / "circuits" / "base" / "step-0" / name).is_file()
+        for name in ("sql.json", "refusal.json")
+    ) or not all(
+        any(row["arm"] == "base" and row["step"] == 0 and row["split"] == part
+            for row in ex.records)
+        and (out / f"base-0-{part}-responses.json").is_file()
+        for part in ("dev", "test")
+    ):
+        checkpoint = out / "base" / "step-0"
         with ex.stage("base", "load", 0):
-            ex.load()
-        with ex.stage("base", "snapshot", 0):
-            checkpoint = out / "base" / "step-0"
-            ex.model.save_pretrained(checkpoint)
-            ex.tok.save_pretrained(checkpoint)
+            if (checkpoint / "config.json").is_file():
+                ex.model = AutoModelForCausalLM.from_pretrained(
+                    checkpoint, torch_dtype=getattr(torch, c["dtype"])).to(ex.device)
+            else:
+                ex.load()
+        if not (checkpoint / "config.json").is_file():
+            with ex.stage("base", "snapshot", 0):
+                ex.model.save_pretrained(checkpoint)
+                ex.tok.save_pretrained(checkpoint)
         record_validation("base", 0)
-        ex.evaluate("base", 0, "dev")
-        ex.evaluate("base", 0, "test")
+        evaluate_once("base", 0, "dev")
+        evaluate_once("base", 0, "test")
         discover_at("base", 0)
         del ex.model
         ex.model = None
@@ -381,12 +438,31 @@ def compare(config, out, judge_client=None, arms=("sql_only", "refusal_only"), c
             torch.cuda.empty_cache()
 
     for arm in arms:
-        if (out / arm / f"step-{c['steps']}").exists():
-            raise FileExistsError(f"Branch already has a final checkpoint: {arm}")
+        snapshots = sorted((out / arm).glob("step-*/training_state.pt"),
+                           key=lambda path: int(path.parent.name.split("-")[1]))
+        if not snapshots and (out / arm).exists() and any((out / arm).glob("step-*")):
+            if any(row["arm"] == arm for row in ex.records):
+                raise RuntimeError(f"{arm} has evaluated snapshots without optimizer state; "
+                                   "exact training resume is unavailable")
+        start_step = int(snapshots[-1].parent.name.split("-")[1]) if snapshots else 0
+        if any(row["arm"] == arm and row["step"] > start_step for row in train_losses):
+            train_losses = [row for row in train_losses
+                            if row["arm"] != arm or row["step"] <= start_step]
+            save(out / "training_losses.json", train_losses)
         with ex.stage(arm, "load", 0):
-            ex.load()
+            if snapshots:
+                ex.model = AutoModelForCausalLM.from_pretrained(
+                    snapshots[-1].parent, torch_dtype=getattr(torch, c["dtype"])).to(ex.device)
+            else:
+                ex.load()
         optimizer = torch.optim.AdamW(ex.model.parameters(), lr=c["lr"])
-        for step in range(1, c["steps"] + 1):
+        if snapshots:
+            load_training_state(snapshots[-1].parent, optimizer, ex.device)
+            record_validation(arm, start_step)
+            evaluate_once(arm, start_step, "dev")
+            if start_step in chosen_steps:
+                discover_at(arm, start_step, optimizer)
+        for step in range(start_step + 1, c["steps"] + 1):
             with ex.stage(arm, "training", step):
                 ex.model.train()
                 optimizer.zero_grad(set_to_none=True)
@@ -407,11 +483,12 @@ def compare(config, out, judge_client=None, arms=("sql_only", "refusal_only"), c
                     path = out / arm / f"step-{step}"
                     ex.model.save_pretrained(path)
                     ex.tok.save_pretrained(path)
+                    save_training_state(path, optimizer, step)
                 record_validation(arm, step)
-                ex.evaluate(arm, step, "dev")
+                evaluate_once(arm, step, "dev")
                 if step in chosen_steps:
                     discover_at(arm, step, optimizer)
-        ex.evaluate(arm, c["steps"], "test")
+        evaluate_once(arm, c["steps"], "test")
         del optimizer, ex.model
         ex.model = None
         gc.collect()

@@ -184,8 +184,17 @@ def discover(args):
         algorithm="ibcircuit",
     )
     model.eval()
-    scores, histories = {}, []
-    for batch_index, batch in enumerate(batches, start=1):
+    progress_path = args.output.with_suffix(".progress.json")
+    progress_path.parent.mkdir(parents=True, exist_ok=True)
+    if progress_path.is_file():
+        progress = json.loads(progress_path.read_text(encoding="utf-8"))
+        if progress["indices"] != indices:
+            raise ValueError(f"Discovery progress uses different examples: {progress_path}")
+        scores, histories = progress["node_scores"], progress["batches"]
+    else:
+        scores, histories = {}, []
+    for batch_index, batch in enumerate(batches[len(histories):], start=len(histories) + 1):
+        torch.manual_seed(args.seed + batch_index)
         args.progress_desc = f"SQL IBCircuit batch {batch_index}/{len(batches)}"
         batch_scores, diagnostics = fit_batch(
             model, [rows[i] for i in batch], args, config.get("chat_template_kwargs", {}),
@@ -193,6 +202,7 @@ def discover(args):
         for name, value in batch_scores.items():
             scores[name] = scores.get(name, 0.0) + value * len(batch) / len(indices)
         histories.append(dict(indices=batch, **diagnostics))
+        save(progress_path, dict(indices=indices, node_scores=scores, batches=histories))
     if args.top_k > len(scores):
         raise ValueError(f"top-k={args.top_k} exceeds the {len(scores)} scored nodes")
     if gpu:

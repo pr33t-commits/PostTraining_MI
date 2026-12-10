@@ -116,14 +116,25 @@ def fit_prompt_answer_batch(
 
 
 def fit_batch(model, rows, args, template_kwargs):
-    scores, diagnostics = fit_prompt_answer_batch(
-        model, rows, args, template_kwargs, sql_prompt, lambda row: row["answer"], "full",
-    )
+    if args.loss == "kl":
+        from sql_ib_stream import fit_generated_batch
+        scores, diagnostics = fit_generated_batch(model, rows, args, template_kwargs, sql_prompt)
+    else:
+        scores, diagnostics = fit_prompt_answer_batch(
+            model, rows, args, template_kwargs, sql_prompt, lambda row: row["answer"], "full",
+        )
     diagnostics["sql_tokens"] = diagnostics["answer_tokens"]
     return scores, diagnostics
 
 
 def discover(args):
+    for key, default in dict(max_tokens=5, max_new_tokens=512, temperature=1.0, num_samples=1).items():
+        if not hasattr(args, key):
+            setattr(args, key, default)
+    if min(args.max_tokens, args.max_new_tokens, args.num_samples) < 1:
+        raise ValueError("max_tokens, max_new_tokens and num_samples must be positive")
+    if not math.isfinite(args.temperature) or args.temperature < 0:
+        raise ValueError("temperature must be finite and nonnegative")
     if args.device == "auto":
         args.device = "cuda" if torch.cuda.is_available() else "cpu"
     if torch.device(args.device).type not in {"cpu", "cuda"}:
@@ -185,6 +196,7 @@ def discover(args):
     seconds = time.perf_counter() - start
     result = dict(
         algorithm="ibcircuit", task="sql_full_answer", checkpoint=str(checkpoint.resolve()),
+        answer_source="generated" if args.loss == "kl" else "dataset",
         scope=args.scope, loss=args.loss, beta=args.beta, lr=args.lr, seed=args.seed, device=args.device,
         node_scores=scores, selected=sorted(scores, key=scores.get, reverse=True)[:args.top_k],
         batches=histories, seconds=seconds, gpu_hours=seconds / 3600 if gpu else 0.0,
@@ -202,6 +214,10 @@ def main():
     parser.add_argument("--device", default="auto")
     parser.add_argument("--scope", choices=("mlp", "heads", "both"), default="both")
     parser.add_argument("--loss", choices=("kl", "ce"), default="kl")
+    parser.add_argument("--max-tokens", type=int, default=5, help="Response positions per KL chunk (not generation length)")
+    parser.add_argument("--max-new-tokens", type=int, default=512)
+    parser.add_argument("--temperature", type=float, default=1.0, help="Sampling temperature; 0 selects greedy")
+    parser.add_argument("--num-samples", type=int, default=1, help="Fixed teacher responses per prompt")
     parser.add_argument("--examples", type=int, default=16)
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--steps", type=int, default=100)

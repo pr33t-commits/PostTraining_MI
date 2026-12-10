@@ -79,9 +79,14 @@ def smoke(check_ibcircuit=False):
                     run_dir=root/"activation_steering", output=artifact, arm="sql_only",
                     checkpoint_step=1, device="cpu", scope="both", loss=loss,
                     examples=2, batch_size=2, steps=2, lr=0.05, beta=0.01, top_k=1, seed=42,
+                    max_new_tokens=3, max_tokens=2, temperature=0, num_samples=1,
                 ))
                 result = json.loads(artifact.read_text())
-                assert result["batches"][0]["sql_tokens"] == 4
+                if loss == "ce":
+                    assert result["batches"][0]["sql_tokens"] == 4
+                else:
+                    assert 2 <= result["batches"][0]["sql_tokens"] <= 6
+                    assert result["answer_source"] == "generated"
                 assert len(result["node_scores"]) == 6
                 assert len(result["selected"]) == 1
             sample_rows = [dict(prompt="I 0", answer="select 1"),

@@ -2,8 +2,8 @@
 
 This recipe targets Ubuntu 24.04, Python 3.12, an NVIDIA GPU supported by CUDA
 12.6, and a CUDA 12.6 development toolkit (including `nvcc`). Use a provider GPU
-image with a working NVIDIA driver. No virtual environment is created: Python
-packages are installed into the VM user's Python site-packages.
+image with a working NVIDIA driver. Create an isolated Python 3.12 virtual
+environment so Conda or system Python versions cannot accidentally be used.
 
 These commands have been prepared from project and upstream metadata, but have
 not been executed on a VM. The upstream commits and core framework versions are
@@ -21,7 +21,11 @@ nvidia-smi
 nvcc --version
 ```
 
-Use Python 3.12 for this recipe. `nvcc` must report a compatible CUDA 12.6 toolkit;
+Use Python 3.12 for this recipe. SafeTune requires Python 3.12 or newer; Python
+3.10 will fail while preparing the pinned SafeTune package. If your VM's
+`python3` is 3.10, install Python 3.12 alongside it (Ubuntu 24.04 provides
+`python3.12` and `python3.12-venv`) and use `python3.12` in the following steps.
+`nvcc` must report a compatible CUDA 12.6 toolkit;
 the CUDA version displayed by `nvidia-smi` describes driver capability, not an
 installed compiler. If `nvcc` is missing, install the CUDA 12.6 **toolkit** using
 [NVIDIA's Ubuntu installation instructions](https://docs.nvidia.com/cuda/cuda-installation-guide-linux/)
@@ -32,40 +36,56 @@ before building the optimized kernels. Keep the provider's working driver.
 Replace the URL below with this project's Git remote (not SafeTune's remote).
 
 ```bash
-git clone YOUR_PROJECT_GIT_URL PostTraining_MI
+git clone \
+  --branch experiment/sql-ib-streaming \
+  https://github.com/pr33t-commits/PostTraining_MI.git \
+  PostTraining_MI
 cd PostTraining_MI
+git clone \
+  --branch feature/qwen35-transformer-bridge \
+  https://github.com/pr33t-commits/CircuitKIT.git \
+  upstream/CircuitKIT
+git clone \
+  https://github.com/Lexsi-Labs/SafeTune.git \
+  upstream/SafeTune
 git rev-parse HEAD
 ```
 
-## 3. Install packages without a virtual environment
+## 3. Create a Python 3.12 environment and install packages
 
-Ubuntu's system Python is externally managed. On this dedicated instance we
-explicitly allow pip installs into the user's site-packages; do not use `sudo pip`.
-Run these commands in the same shell from the project root:
+Use the VM's existing CUDA-enabled PyTorch installation as the starting point.
+The virtual environment below can see those installed packages, so the
+requirements install should not replace PyTorch. Do not use `--user` inside the
+environment. From the project root:
 
 ```bash
-export PATH="$HOME/.local/bin:$PATH"
-export PIP_BREAK_SYSTEM_PACKAGES=1
-python3 -m pip install --user --upgrade pip setuptools wheel packaging ninja
+python3.12 -m venv --system-site-packages .venv
+source .venv/bin/activate
+python --version
+python -m pip --version
+python -c 'import torch; print(torch.__version__, torch.version.cuda, torch.cuda.is_available())'
+python -m pip install --upgrade pip setuptools wheel packaging ninja
 
-python3 -m pip install --user torch==2.13.0 torchvision==0.28.0 \
-  --index-url https://download.pytorch.org/whl/cu126
-
-python3 -m pip install --user -c constraints-vm.txt \
+python -m pip install -c constraints-vm.txt \
   -r requirements.txt -r requirements-upstream.txt
 
-MAX_JOBS=2 python3 -m pip install --user --no-build-isolation \
+MAX_JOBS=2 python -m pip install --no-build-isolation \
   -c constraints-vm.txt -r requirements-additional.txt
 
-python3 -m pip check
+python -m pip check
 ```
 
-The last install supplies `causal-conv1d` and `flash-linear-attention`. It may
-compile CUDA extensions, hence PyTorch and the development toolkit must already
-be available. Constraints keep that step from silently replacing PyTorch.
-SafeTune and CircuitKIT are installed from the recorded Git commits. Local edits
-to the sibling CircuitKIT checkout on the original computer are not included;
-`python-dotenv` is explicitly included here.
+If the VM's preinstalled PyTorch is not CUDA-enabled or `torch.cuda.is_available()`
+is false, stop and follow the provider's instructions for enabling its GPU PyTorch
+stack before installing the project dependencies. Do not blindly upgrade PyTorch
+from PyPI: select a wheel that matches the provider's driver and toolkit. The
+additional requirements compile `causal-conv1d` and `flash-linear-attention`, so
+PyTorch and `nvcc` must already work. Constraints prevent those builds from
+silently replacing the installed PyTorch. SafeTune and CircuitKIT are installed
+from their recorded Git commits. The CircuitKIT pin uses the project's Qwen3.5
+TransformerBridge fork. Cloning that branch alone does not replace an older
+CircuitKIT package already installed in the Python environment; check with
+`python -c 'import circuitkit; print(circuitkit.__file__)'`.
 
 ## 4. Configure credentials and download the model
 
@@ -79,7 +99,7 @@ Set `HF_TOKEN` and `OPENAI_API_KEY`. The `.env` file is ignored by Git. Configur
 the saved Hugging Face login without printing the token:
 
 ```bash
-python3 - <<'PY'
+python - <<'PY'
 from dotenv import dotenv_values
 from huggingface_hub import login, snapshot_download
 token = dotenv_values('.env').get('HF_TOKEN')
@@ -121,8 +141,8 @@ experiments.
 ## 6. Open the notebook
 
 ```bash
-python3 -m ipykernel install --user --name posttraining-mi --display-name 'PostTraining MI'
-python3 -m jupyterlab --no-browser --ip=127.0.0.1 --port=8888
+python -m ipykernel install --user --name posttraining-mi --display-name 'PostTraining MI'
+python -m jupyterlab --no-browser --ip=127.0.0.1 --port=8888
 ```
 
 On your computer, tunnel to the VM (replace `VM_USER` and `VM_IP`):
@@ -166,4 +186,4 @@ schemas but no populated databases; its score is LLM-judged, not execution-verif
 - [causal-conv1d installation](https://github.com/Dao-AILab/causal-conv1d)
 - [Flash Linear Attention installation](https://github.com/fla-org/flash-linear-attention)
 - [SafeTune source](https://github.com/Lexsi-Labs/SafeTune/tree/c1fc49bb44a5193e08f4fac023f2fbbd1a585b3a)
-- [CircuitKIT source](https://github.com/Lexsi-Labs/CircuitKIT/tree/601a5d392bab32aa600de5db12abea1cd6b2b6ec)
+- [CircuitKIT Qwen3.5 Bridge source](https://github.com/pr33t-commits/CircuitKIT/tree/ea520d39bdce1dcdee5aa2de3a08626b09475a8e)

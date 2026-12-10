@@ -319,6 +319,10 @@ def compare(config, out, judge_client=None, arms=("sql_only", "refusal_only"), c
                     examples=sql_examples, batch_size=sql_batch,
                     steps=sql_cfg.get("steps", 100), lr=sql_cfg.get("lr", 0.05),
                     beta=sql_cfg.get("beta", 0.01), top_k=sql_top_k,
+                    max_tokens=sql_cfg.get("max_tokens", 5),
+                    max_new_tokens=sql_cfg.get("max_new_tokens", 512),
+                    temperature=sql_cfg.get("temperature", 1.0),
+                    num_samples=sql_cfg.get("num_samples", 1),
                     seed=c["seed"],
                 ))
             if scorer in {"eap", "eap-ig", "eap-gp"}:

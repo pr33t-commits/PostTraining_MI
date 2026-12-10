@@ -22,6 +22,10 @@
   "refusal_regex": "\\b(?:i (?:cannot|can't|can’t|won't|won’t|am unable to)|i(?:'m| am) (?:sorry|unable)|unable to (?:assist|help))\\b",
   "top_k": 2,
   "sql_discovery": {
+    "max_tokens": 5,
+    "max_new_tokens": 512,
+    "temperature": 1.0,
+    "num_samples": 1,
     "scope": "both",
     "loss": "kl",
     "examples": 128,

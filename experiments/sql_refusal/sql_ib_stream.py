@@ -47,7 +47,7 @@ def projected_forward(model, tokens, attention, positions, ib=None):
         return output if isinstance(output, torch.Tensor) else output.logits
 
 
-def generate_trajectories(model, prompts, args):
+def generate_trajectories(model, prompts, args, reference_lengths=None, regeneration_counts=None):
     """Full-vocabulary sampling, isolated from the global IB training RNG."""
     rng = torch.Generator(device=args.device).manual_seed(args.seed)
     eos = model.tokenizer.eos_token_id
@@ -55,22 +55,34 @@ def generate_trajectories(model, prompts, args):
     with torch.no_grad():
         for _ in range(args.num_samples):
             responses = []
-            for prompt in prompts:
-                sequence = list(prompt)
+            sample_regenerations = []
+            for prompt_index, prompt in enumerate(prompts):
                 response = []
-                for _ in range(args.max_new_tokens):
-                    tokens = torch.tensor([sequence], device=args.device)
-                    pos = torch.tensor([[len(sequence) - 1]], device=args.device)
-                    logits = projected_forward(model, tokens, torch.ones_like(tokens), pos)[0, 0].float()
-                    token = (logits.argmax() if args.temperature == 0 else
-                             torch.multinomial((logits / args.temperature).softmax(-1), 1, generator=rng)[0])
-                    token = int(token)
-                    response.append(token)
-                    sequence.append(token)
-                    if token == eos:
+                regenerations = 0
+                while True:
+                    sequence = list(prompt)
+                    response = []
+                    for _ in range(args.max_new_tokens):
+                        tokens = torch.tensor([sequence], device=args.device)
+                        pos = torch.tensor([[len(sequence) - 1]], device=args.device)
+                        logits = projected_forward(model, tokens, torch.ones_like(tokens), pos)[0, 0].float()
+                        token = (logits.argmax() if args.temperature == 0 else
+                                 torch.multinomial((logits / args.temperature).softmax(-1), 1, generator=rng)[0])
+                        token = int(token)
+                        response.append(token)
+                        sequence.append(token)
+                        if token == eos:
+                            break
+                    too_long = (reference_lengths is not None and
+                                len(response) > 2.5 * reference_lengths[prompt_index])
+                    if not too_long or regenerations >= 3:
                         break
+                    regenerations += 1
                 responses.append(response)
+                sample_regenerations.append(regenerations)
             samples.append(responses)
+            if regeneration_counts is not None:
+                regeneration_counts.append(sample_regenerations)
     return samples
 
 
@@ -186,7 +198,20 @@ def fit_generated_batch(model, rows, args, template_kwargs, prompt_getter):
     gpu = torch.device(args.device).type == "cuda"
     if gpu:
         torch.cuda.reset_peak_memory_stats(args.device)
-    samples = generate_trajectories(model, prompts, args)
+    reference_lengths = [
+        max(1, len(model.tokenizer.encode(row["answer"], add_special_tokens=False)))
+        for row in rows
+    ]
+    regeneration_counts = []
+    samples = generate_trajectories(
+        model, prompts, args, reference_lengths, regeneration_counts,
+    )
+    trajectory_lengths = [[len(response) for response in sample] for sample in samples]
+    print(
+        "SQL IBCircuit generated trajectory lengths (tokens): "
+        f"{trajectory_lengths}; regenerations: {regeneration_counts}",
+        flush=True,
+    )
     prepared, baseline_ce = prepare_teacher(model, prompts, samples, args)
     ib = IBHookedTransformer(model, batch_size=len(rows), device=args.device, scope=args.scope, level="node")
     params = ib.get_trainable_parameters()
@@ -204,7 +229,9 @@ def fit_generated_batch(model, rows, args, template_kwargs, prompt_getter):
         examples=len(rows), answer_tokens=sum(len(r) for sample in samples for r in sample),
         baseline_ce=baseline_ce, history=history,
         generation=dict(max_new_tokens=args.max_new_tokens, temperature=args.temperature,
-                        num_samples=args.num_samples, seed=args.seed),
+                        num_samples=args.num_samples, seed=args.seed,
+                        max_answer_length_ratio=2.5, max_regenerations=3),
+        trajectory_regenerations=regeneration_counts,
         max_tokens=args.max_tokens, activation_offload=gpu, inactive_nodes=inactive,
         trajectories=[[dict(token_ids=r, length=len(r), termination="eos" if r[-1] == eos else "cap")
                        for r in sample] for sample in samples],

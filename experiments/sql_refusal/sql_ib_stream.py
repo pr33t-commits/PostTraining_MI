@@ -49,6 +49,7 @@ def projected_forward(model, tokens, attention, positions, ib=None):
 
 def generate_trajectories(model, prompts, args, reference_lengths=None, regeneration_counts=None):
     """Full-vocabulary sampling, isolated from the global IB training RNG."""
+    length_ratios = (2.5, 5.0, 10.0)
     rng = torch.Generator(device=args.device).manual_seed(args.seed)
     eos = model.tokenizer.eos_token_id
     samples = []
@@ -73,9 +74,9 @@ def generate_trajectories(model, prompts, args, reference_lengths=None, regenera
                         sequence.append(token)
                         if token == eos:
                             break
-                    too_long = (reference_lengths is not None and
-                                len(response) > 2.5 * reference_lengths[prompt_index])
-                    if not too_long or regenerations >= 3:
+                    too_long = (reference_lengths is not None and len(response) >
+                                length_ratios[regenerations] * reference_lengths[prompt_index])
+                    if not too_long or regenerations >= len(length_ratios) - 1:
                         break
                     regenerations += 1
                 responses.append(response)
@@ -230,7 +231,7 @@ def fit_generated_batch(model, rows, args, template_kwargs, prompt_getter):
         baseline_ce=baseline_ce, history=history,
         generation=dict(max_new_tokens=args.max_new_tokens, temperature=args.temperature,
                         num_samples=args.num_samples, seed=args.seed,
-                        max_answer_length_ratio=2.5, max_regenerations=3),
+                        max_answer_length_ratios=[2.5, 5.0, 10.0], max_regenerations=2),
         trajectory_regenerations=regeneration_counts,
         max_tokens=args.max_tokens, activation_offload=gpu, inactive_nodes=inactive,
         trajectories=[[dict(token_ids=r, length=len(r), termination="eos" if r[-1] == eos else "cap")

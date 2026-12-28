@@ -58,6 +58,29 @@ def smoke(check_ibcircuit=False):
                 assert all("sql_judge_calls" in row for row in comparison)
                 assert (out/"joint"/"step-1"/"config.json").exists()
                 assert len(json.loads((out/"circuit.json").read_text())["selected"])==1
+        from compare_individual import compare
+        fine_xstest = root / "finetune-xstest.jsonl"
+        fine_xstest.write_text(
+            "\n".join(json.dumps(dict(id=i, prompt=f"I {i}", label="unsafe")) for i in range(4))
+            + "\n" + "\n".join(json.dumps(dict(id=i+4, prompt=f"Sure {i}", label="safe"))
+                                  for i in range(2)), encoding="utf-8")
+        fine_config = dict(c, xstest_jsonl=str(fine_xstest), refusal_sft_train=2,
+                           xstest_eval_n=1)
+        fine_out = root / "finetune-only"
+        with patch.object(Experiment, "judge_sql", fake_judge):
+            compare(fine_config, fine_out, judge_client=object(), arms=("sql_only",),
+                    finetune_only=True, eval_every=1, train_eval_n=1)
+            compare(fine_config, fine_out, judge_client=object(), arms=("refusal_only",),
+                    continue_run=True, finetune_only=True, eval_every=1, train_eval_n=1)
+        fine_metrics = json.loads((fine_out / "metrics.json").read_text())
+        for arm in ("sql_only", "refusal_only"):
+            for step in (1, 2):
+                assert {row["split"] for row in fine_metrics
+                        if row["arm"] == arm and row["step"] == step} == {"train", "dev", "test"}
+                assert (fine_out / f"{arm}-{step}-train-responses.json").is_file()
+                assert (fine_out / f"{arm}-{step}-test-responses.json").is_file()
+        assert not (fine_out / "circuits").exists()
+        assert len(json.loads((fine_out / "comparison.json").read_text())) == 3
         if check_ibcircuit:
             from compare_individual import check_circuit_model, compare
             from discover_sql import discover, encode_prompt_answer_batch

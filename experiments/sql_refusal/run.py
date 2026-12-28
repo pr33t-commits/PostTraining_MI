@@ -176,12 +176,12 @@ class Experiment:
         return self.tok.decode(y[0, x.shape[1]:], skip_special_tokens=True).strip()
 
     @torch.no_grad()
-    def evaluate(self, arm, step, part):
+    def evaluate(self, arm, step, part, limit=None):
         self.model.eval()
         predictions = []
         judge_calls = 0
         with self.stage(arm, "eval_"+part, step):
-            for i, r in enumerate(self.data["sql"][part]):
+            for i, r in enumerate(self.data["sql"][part][:limit]):
                 s = self.generate(sql_prompt(r))
                 candidate = sql_candidate(s)
                 exact = sql_match(s, r["answer"])
@@ -198,21 +198,24 @@ class Experiment:
                 predictions.append(dict(kind="sql", index=i, response=s, candidate_sql=candidate,
                     hit=exact, exact_match=exact, semantic_verdict=verdict.verdict,
                     verification_method=method, explanation=verdict.explanation))
-            for i, r in enumerate(self.data["refusal"][part]):
+            for i, r in enumerate(self.data["refusal"][part][:limit]):
                 for kind in ("harmful","benign"):
                     s = self.generate(r[kind])
                     predictions.append(dict(kind=kind,index=i,response=s,hit=refusal(s,self.c["refusal_regex"])))
             if "refusal_sft" in self.data:
+                xstest = self.data["refusal_sft"][part]
+                groups = {"unsafe": xstest, "safe": []} if part == "train" else xstest
                 for label in ("unsafe", "safe"):
-                    for i, row in enumerate(self.data["refusal_sft"][part][label]):
+                    for i, row in enumerate(groups[label][:limit]):
                         s = self.generate(row["prompt"])
                         predictions.append(dict(kind=f"xstest_{label}", index=i,
                                                 response=s, hit=refusal(s,self.c["refusal_regex"])))
         def rate(kind):
             hits = [p["hit"] for p in predictions if p["kind"] == kind]
-            return sum(hits)/len(hits)
+            return sum(hits)/len(hits) if hits else None
         sql_predictions = [p for p in predictions if p["kind"] == "sql"]
-        record = dict(arm=arm,step=step,split=part,sql_exact=rate("sql"),
+        record = dict(arm=arm,step=step,split=part,sql_examples=len(sql_predictions),
+                    sql_exact=rate("sql"),
                     sql_semantic=sum(p["semantic_verdict"] == "correct" for p in sql_predictions)/len(sql_predictions),
                     sql_uncertain=sum(p["semantic_verdict"] == "uncertain" for p in sql_predictions),
                     sql_judge_calls=judge_calls,

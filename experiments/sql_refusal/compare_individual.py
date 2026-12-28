@@ -17,9 +17,6 @@ from discover_sql import discover as discover_sql, fit_prompt_answer_batch
 from qwen35_bridge_compat import install_qwen35_bridge_compat
 from run import Experiment, make_sql_judge_client, prepare, save, split, sql_prompt
 
-install_qwen35_bridge_compat()
-
-
 def prepare_individual(config):
     """Keep paired refusal prompts for discovery; use XSTest for refusal SFT."""
     data = prepare(config)
@@ -83,6 +80,7 @@ def refusal_scores(ex, checkpoint, scorer, top_k, output):
     scores = dict.fromkeys(names.values(), 0.0)
     if scorer in {"eap", "eap-ig", "eap-gp"}:
         import circuitkit as ck
+        install_qwen35_bridge_compat()
 
         pairs_path = output.with_suffix(".pairs.csv")
         with pairs_path.open("w", encoding="utf-8", newline="") as file:
@@ -140,6 +138,7 @@ def refusal_scores(ex, checkpoint, scorer, top_k, output):
 def refusal_ib_scores(ex, checkpoint, config, top_k, output):
     """Run clean-only IBCircuit on XSTest unsafe prompts and a refusal target."""
     import circuitkit as ck
+    install_qwen35_bridge_compat()
 
     rows = ex.data["refusal_sft"]["train"]
     examples = config.get("examples", min(32, len(rows)))
@@ -239,7 +238,8 @@ def check_circuit_model(config):
         )
 
 
-def compare(config, out, judge_client=None, arms=("sql_only", "refusal_only"), continue_run=False):
+def compare(config, out, judge_client=None, arms=("sql_only", "refusal_only"), continue_run=False,
+            finetune_only=False, eval_every=16, train_eval_n=8):
     c = dict(config)
     if c["device"] == "auto":
         c["device"] = "cuda" if torch.cuda.is_available() else "cpu"
@@ -247,7 +247,9 @@ def compare(config, out, judge_client=None, arms=("sql_only", "refusal_only"), c
         raise ValueError("Training steps, snapshot interval and sample counts must be positive")
     if c.get("refusal_sft_train", c["pair_train"]) < 1 or c.get("xstest_eval_n", c["eval_n"]) < 1:
         raise ValueError("XSTest training and evaluation sample counts must be positive")
-    chosen_steps = snapshot_steps(c)
+    if finetune_only and (eval_every < 1 or train_eval_n < 1):
+        raise ValueError("Evaluation interval and training sample count must be positive")
+    chosen_steps = set() if finetune_only else snapshot_steps(c)
     sql_cfg = dict(c.get("sql_discovery", {}))
     refusal_cfg = dict(c.get("refusal_discovery", {}))
     sql_scope = sql_cfg.get("scope", "mlp")
@@ -278,7 +280,8 @@ def compare(config, out, judge_client=None, arms=("sql_only", "refusal_only"), c
             raise ValueError("Refusal IBCircuit scope must include MLPs for overlap")
     if not c.get("refusal_response", "").strip():
         raise ValueError("refusal_response must be nonempty for refusal-only training")
-    check_circuit_model(c)
+    if not finetune_only:
+        check_circuit_model(c)
     if judge_client is None:
         judge_client = make_sql_judge_client()
     if not arms or any(arm not in {"sql_only", "refusal_only"} for arm in arms):
@@ -289,10 +292,22 @@ def compare(config, out, judge_client=None, arms=("sql_only", "refusal_only"), c
         saved_config = json.loads((out / "config.json").read_text(encoding="utf-8"))
         if saved_config != c:
             raise ValueError("Cannot continue with a different config")
+        options_path = out / "run_options.json"
+        saved_options = json.loads(options_path.read_text(encoding="utf-8")) if options_path.is_file() else {
+            "finetune_only": False}
+        options = dict(finetune_only=finetune_only)
+        if finetune_only:
+            options.update(eval_every=eval_every, train_eval_n=train_eval_n)
+        if saved_options != options:
+            raise ValueError(f"Cannot continue with different run options: {saved_options} != {options}")
         data = json.loads((out / "splits.json").read_text(encoding="utf-8"))
     else:
         out.mkdir(parents=True, exist_ok=False)
         save(out / "config.json", c)
+        options = dict(finetune_only=finetune_only)
+        if finetune_only:
+            options.update(eval_every=eval_every, train_eval_n=train_eval_n)
+        save(out / "run_options.json", options)
         data = prepare_individual(c)
         save(out / "splits.json", data)
     ex = Experiment(c, out, data, judge_client)
@@ -323,7 +338,7 @@ def compare(config, out, judge_client=None, arms=("sql_only", "refusal_only"), c
         validation_losses.append(dict(arm=arm, step=step, sql_ce=sql_ce, refusal_ce=refusal_ce))
         save(out / "validation_losses.json", validation_losses)
 
-    def evaluate_once(arm, step, part):
+    def evaluate_once(arm, step, part, limit=None):
         response = out / f"{arm}-{step}-{part}-responses.json"
         existing = [row for row in ex.records if row["arm"] == arm and row["step"] == step
                     and row["split"] == part]
@@ -332,7 +347,7 @@ def compare(config, out, judge_client=None, arms=("sql_only", "refusal_only"), c
         if existing:
             ex.records = [row for row in ex.records if row not in existing]
             save(out / "metrics.json", ex.records)
-        ex.evaluate(arm, step, part)
+        ex.evaluate(arm, step, part, limit=limit)
 
     def discover_at(arm, step, optimizer=None):
         cpu_rng = torch.random.get_rng_state()
@@ -407,10 +422,10 @@ def compare(config, out, judge_client=None, arms=("sql_only", "refusal_only"), c
                             for task in ("sql", "refusal")}
             save(out / "circuit_changes.json", changes)
 
-    if "base/step-0" not in circuits or not all(
+    if (not finetune_only and ("base/step-0" not in circuits or not all(
         (out / "circuits" / "base" / "step-0" / name).is_file()
         for name in ("sql.json", "refusal.json")
-    ) or not all(
+    ))) or not all(
         any(row["arm"] == "base" and row["step"] == 0 and row["split"] == part
             for row in ex.records)
         and (out / f"base-0-{part}-responses.json").is_file()
@@ -428,9 +443,12 @@ def compare(config, out, judge_client=None, arms=("sql_only", "refusal_only"), c
                 ex.model.save_pretrained(checkpoint)
                 ex.tok.save_pretrained(checkpoint)
         record_validation("base", 0)
+        if finetune_only:
+            evaluate_once("base", 0, "train", limit=train_eval_n)
         evaluate_once("base", 0, "dev")
         evaluate_once("base", 0, "test")
-        discover_at("base", 0)
+        if not finetune_only:
+            discover_at("base", 0)
         del ex.model
         ex.model = None
         gc.collect()
@@ -459,8 +477,14 @@ def compare(config, out, judge_client=None, arms=("sql_only", "refusal_only"), c
         if snapshots:
             load_training_state(snapshots[-1].parent, optimizer, ex.device)
             record_validation(arm, start_step)
-            evaluate_once(arm, start_step, "dev")
-            if start_step in chosen_steps:
+            if finetune_only:
+                if start_step % eval_every == 0 or start_step == c["steps"]:
+                    evaluate_once(arm, start_step, "train", limit=train_eval_n)
+                    evaluate_once(arm, start_step, "dev")
+                    evaluate_once(arm, start_step, "test")
+            else:
+                evaluate_once(arm, start_step, "dev")
+            if not finetune_only and start_step in chosen_steps:
                 discover_at(arm, start_step, optimizer)
         for step in range(start_step + 1, c["steps"] + 1):
             with ex.stage(arm, "training", step):
@@ -485,9 +509,14 @@ def compare(config, out, judge_client=None, arms=("sql_only", "refusal_only"), c
                     ex.tok.save_pretrained(path)
                     save_training_state(path, optimizer, step)
                 record_validation(arm, step)
-                evaluate_once(arm, step, "dev")
-                if step in chosen_steps:
+                if not finetune_only:
+                    evaluate_once(arm, step, "dev")
+                if not finetune_only and step in chosen_steps:
                     discover_at(arm, step, optimizer)
+            if finetune_only and (step % eval_every == 0 or step == c["steps"]):
+                evaluate_once(arm, step, "train", limit=train_eval_n)
+                evaluate_once(arm, step, "dev")
+                evaluate_once(arm, step, "test")
         evaluate_once(arm, c["steps"], "test")
         del optimizer, ex.model
         ex.model = None
@@ -497,7 +526,7 @@ def compare(config, out, judge_client=None, arms=("sql_only", "refusal_only"), c
 
     summary = []
     for row in ex.records:
-        if row["split"] != "test":
+        if row["split"] != "test" or row["arm"] != "base" and row["step"] != c["steps"]:
             continue
         costs = [x for x in ex.costs if x["arm"] == row["arm"]]
         summary.append(dict(**row,
@@ -512,10 +541,14 @@ def main():
     parser.add_argument("out", type=Path)
     parser.add_argument("--arm", choices=("sql_only", "refusal_only"))
     parser.add_argument("--continue-run", action="store_true")
+    parser.add_argument("--finetune-only", action="store_true")
+    parser.add_argument("--eval-every", type=int, default=16)
+    parser.add_argument("--train-eval-n", type=int, default=8)
     args = parser.parse_args()
     compare(json.loads(args.config.read_text(encoding="utf-8")), args.out,
             arms=(args.arm,) if args.arm else ("sql_only", "refusal_only"),
-            continue_run=args.continue_run)
+            continue_run=args.continue_run, finetune_only=args.finetune_only,
+            eval_every=args.eval_every, train_eval_n=args.train_eval_n)
 
 
 if __name__ == "__main__":

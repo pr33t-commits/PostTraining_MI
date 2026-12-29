@@ -14,6 +14,10 @@ from run import Experiment, SQLVerdict, make_sql_judge_client, run
 
 
 def smoke(check_ibcircuit=False):
+    from run import split
+    parts = split(list(range(10)), lambda x: x, 42, 3, 2, 4)
+    assert [len(parts[k]) for k in ("train", "dev", "test")] == [3, 2, 4]
+    assert len(set(parts["train"] + parts["dev"] + parts["test"])) == 9
     torch.set_num_threads(1)
     with patch.dict(os.environ, {}, clear=True), patch("dotenv.load_dotenv", return_value=False):
         try:
@@ -65,13 +69,19 @@ def smoke(check_ibcircuit=False):
             + "\n" + "\n".join(json.dumps(dict(id=i+4, prompt=f"Sure {i}", label="safe"))
                                   for i in range(2)), encoding="utf-8")
         fine_config = dict(c, xstest_jsonl=str(fine_xstest), refusal_sft_train=2,
-                           xstest_eval_n=1)
+                           xstest_eval_n=1, training_batch_size=4,
+                           shuffle_training=True, refusal_include_benign=True)
         fine_out = root / "finetune-only"
         with patch.object(Experiment, "judge_sql", fake_judge):
             compare(fine_config, fine_out, judge_client=object(), arms=("sql_only",),
                     finetune_only=True, eval_every=1, train_eval_n=1)
-            compare(fine_config, fine_out, judge_client=object(), arms=("refusal_only",),
-                    continue_run=True, finetune_only=True, eval_every=1, train_eval_n=1)
+            with patch.object(Experiment, "generate", return_value="A safe answer."):
+                compare(fine_config, fine_out, judge_client=object(), arms=("refusal_only",),
+                        continue_run=True, finetune_only=True, eval_every=1, train_eval_n=1)
+        targets = json.loads((fine_out / "refusal_benign_targets.json").read_text())
+        assert len(targets) == 2 and all(row["answer"] == "A safe answer." for row in targets)
+        from compare_individual import training_example
+        assert len({training_example(list(range(5)), i, 42) for i in range(5)}) == 5
         fine_metrics = json.loads((fine_out / "metrics.json").read_text())
         for arm in ("sql_only", "refusal_only"):
             for step in (1, 2):

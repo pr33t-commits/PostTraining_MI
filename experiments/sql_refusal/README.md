@@ -1,5 +1,32 @@
 # SQL training and refusal retention
 
+## Balanced fine-tuning pilot
+
+`individual_balanced.json` is a separate experimental configuration. It uses four
+sequential microbatches per optimizer update, deterministic shuffled passes, and
+256 updates (1,024 example presentations). SQL therefore receives four passes
+through 256 examples. Refusal training balances 160 unsafe examples with an
+equally sized oversample of up to 32 distinct benign paired prompts.
+
+The base model generates the benign targets before refusal training; they are
+saved in `refusal_benign_targets.json` and reused on resume. Empty outputs and
+outputs matching the refusal regex are excluded. This filter does not establish
+that an answer is accurate, complete, or safe: inspect the saved targets before
+interpreting results. Repeated safe examples and a single unsafe target also
+limit diversity. Use a new output directory:
+
+```sh
+python experiments/sql_refusal/orchestrate_individual.py experiments/sql_refusal/individual_balanced.json results/sql-refusal-balanced --finetune-only
+```
+
+Optimizer steps now represent batches of four rather than individual examples.
+Select settings using development data and reserve test data for final reporting;
+the current fine-tuning-only mode still records test results at each interval.
+The pilot sets aside 8 dev and 32 test examples for SQL and paired refusals,
+plus 8 dev and 32 test examples in each XSTest safe and unsafe category.
+The unsafe XSTest training set was reduced from 184 to 160 to fit the larger test set.
+This is a pilot, not a guarantee of improved performance.
+
 From the PostTraining_MI directory, use the project's PyTorch / transformers / datasets environment and run
 
 ```sh

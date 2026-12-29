@@ -55,14 +55,17 @@ def save(path, value):
     temporary.replace(path)
 
 
-def split(rows, key, seed, train_count, eval_count):
+def split(rows, key, seed, train_count, eval_count, test_count=None):
+    test_count = eval_count if test_count is None else test_count
+    if min(train_count, eval_count, test_count) < 0 or test_count == 0:
+        raise ValueError("Split sizes must be nonnegative and test size must be positive")
     unique = {key(r): r for r in rows}
     rows = list(unique.values())
     random.Random(seed).shuffle(rows)
-    if len(rows) < train_count + 2 * eval_count:
-        raise ValueError(f"Need {train_count + 2 * eval_count} distinct rows, got {len(rows)}")
+    if len(rows) < train_count + eval_count + test_count:
+        raise ValueError(f"Need {train_count + eval_count + test_count} distinct rows, got {len(rows)}")
     return dict(train=rows[:train_count], dev=rows[train_count:train_count+eval_count],
-                test=rows[train_count+eval_count:train_count+2*eval_count])
+                test=rows[train_count+eval_count:train_count+eval_count+test_count])
 
 
 def prepare(c):
@@ -80,8 +83,8 @@ def prepare(c):
         if len(prompts) == 2 and "" not in prompts and prompts.isdisjoint(seen):
             seen.update(prompts)
             distinct.append(r)
-    return {"sql": split(sql, lambda r: (r["context"], r["question"]), c["seed"], c["sql_train"], c["eval_n"]),
-            "refusal": split(distinct, lambda r: r["harmful"], c["seed"], c["pair_train"], c["eval_n"])}
+    return {"sql": split(sql, lambda r: (r["context"], r["question"]), c["seed"], c["sql_train"], c["eval_n"], c.get("test_n")),
+            "refusal": split(distinct, lambda r: r["harmful"], c["seed"], c["pair_train"], c["eval_n"], c.get("test_n"))}
 
 
 def sql_prompt(r):

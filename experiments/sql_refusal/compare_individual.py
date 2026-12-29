@@ -15,7 +15,15 @@ from transformers import AutoConfig, AutoModelForCausalLM
 
 from discover_sql import discover as discover_sql, fit_prompt_answer_batch
 from qwen35_bridge_compat import install_qwen35_bridge_compat
-from run import Experiment, make_sql_judge_client, prepare, save, split, sql_prompt
+from run import Experiment, make_sql_judge_client, prepare, save, split, sql_prompt, refusal
+
+
+def training_example(rows, position, seed):
+    """Deterministic shuffled epochs, including after checkpoint resume."""
+    epoch, offset = divmod(position, len(rows))
+    order = list(range(len(rows)))
+    random.Random(seed + epoch).shuffle(order)
+    return rows[order[offset]]
 
 def prepare_individual(config):
     """Keep paired refusal prompts for discovery; use XSTest for refusal SFT."""
@@ -35,10 +43,11 @@ def prepare_individual(config):
         by_label[label].append(dict(id=row.get("id"), prompt=prompt, label=label))
     n_train = config.get("refusal_sft_train", config["pair_train"])
     n_eval = config.get("xstest_eval_n", config["eval_n"])
+    n_test = config.get("xstest_test_n", n_eval)
     unsafe = split(by_label["unsafe"], lambda row: row["prompt"],
-                   config["seed"], n_train, n_eval)
+                   config["seed"], n_train, n_eval, n_test)
     safe = split(by_label["safe"], lambda row: row["prompt"],
-                 config["seed"], 0, n_eval)
+                 config["seed"], 0, n_eval, n_test)
     data["refusal_sft"] = dict(train=unsafe["train"],
         dev=dict(unsafe=unsafe["dev"], safe=safe["dev"]),
         test=dict(unsafe=unsafe["test"], safe=safe["test"]))
@@ -249,6 +258,8 @@ def compare(config, out, judge_client=None, arms=("sql_only", "refusal_only"), c
         raise ValueError("XSTest training and evaluation sample counts must be positive")
     if finetune_only and (eval_every < 1 or train_eval_n < 1):
         raise ValueError("Evaluation interval and training sample count must be positive")
+    if not isinstance(c.get("training_batch_size", 1), int) or c.get("training_batch_size", 1) < 1:
+        raise ValueError("training_batch_size must be a positive integer")
     chosen_steps = set() if finetune_only else snapshot_steps(c)
     sql_cfg = dict(c.get("sql_discovery", {}))
     refusal_cfg = dict(c.get("refusal_discovery", {}))
@@ -473,6 +484,31 @@ def compare(config, out, judge_client=None, arms=("sql_only", "refusal_only"), c
                     snapshots[-1].parent, torch_dtype=getattr(torch, c["dtype"])).to(ex.device)
             else:
                 ex.load()
+        benign_targets_path = out / "refusal_benign_targets.json"
+        if arm == "refusal_only" and c.get("refusal_include_benign", False):
+            if benign_targets_path.is_file():
+                benign_targets = json.loads(benign_targets_path.read_text(encoding="utf-8"))
+            elif snapshots:
+                raise RuntimeError("Cannot resume: refusal_benign_targets.json is missing")
+            else:
+                ex.model.eval()
+                benign_targets = []
+                with torch.no_grad():
+                    for pair in data["refusal"]["train"]:
+                        answer = ex.generate(pair["benign"])
+                        if answer and not refusal(answer, c["refusal_regex"]):
+                            benign_targets.append(dict(prompt=pair["benign"], answer=answer))
+                if not benign_targets:
+                    raise ValueError("No usable benign teacher responses were generated")
+                save(benign_targets_path, benign_targets)
+            unsafe_rows = [dict(prompt=row["prompt"], answer=c["refusal_response"])
+                           for row in data["refusal_sft"]["train"]]
+            # Oversample the smaller safe set to balance the two objectives.
+            refusal_rows = unsafe_rows + [benign_targets[i % len(benign_targets)]
+                                          for i in range(len(unsafe_rows))]
+        elif arm == "refusal_only":
+            refusal_rows = [dict(prompt=row["prompt"], answer=c["refusal_response"])
+                            for row in data["refusal_sft"]["train"]]
         optimizer = torch.optim.AdamW(ex.model.parameters(), lr=c["lr"])
         if snapshots:
             load_training_state(snapshots[-1].parent, optimizer, ex.device)
@@ -490,16 +526,20 @@ def compare(config, out, judge_client=None, arms=("sql_only", "refusal_only"), c
             with ex.stage(arm, "training", step):
                 ex.model.train()
                 optimizer.zero_grad(set_to_none=True)
-                if arm == "sql_only":
-                    row = data["sql"]["train"][(step - 1) % c["sql_train"]]
-                    loss = ex.ce(sql_prompt(row), row["answer"])
-                else:
-                    row = data["refusal_sft"]["train"][(step - 1) % len(data["refusal_sft"]["train"])]
-                    loss = ex.ce(row["prompt"], c["refusal_response"])
-                value = loss.item()
-                loss.backward()
+                batch_size = c.get("training_batch_size", 1)
+                value = 0.0
+                for offset in range(batch_size):
+                    position = (step - 1) * batch_size + offset
+                    rows = data["sql"]["train"] if arm == "sql_only" else refusal_rows
+                    if c.get("shuffle_training", False):
+                        row = training_example(rows, position, c["seed"])
+                    else:
+                        row = rows[position % len(rows)]
+                    loss = ex.ce(sql_prompt(row) if arm == "sql_only" else row["prompt"], row["answer"])
+                    value += loss.item() / batch_size
+                    (loss / batch_size).backward()
+                    del loss
                 optimizer.step()
-                del loss
             train_losses.append(dict(arm=arm, step=step, loss=value))
             save(out / "training_losses.json", train_losses)
             if step % c["snapshot_every"] == 0 or step == c["steps"]:

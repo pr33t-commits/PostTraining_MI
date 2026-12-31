@@ -1,5 +1,31 @@
 # SQL training and refusal retention
 
+## Varied teacher responses and one-branch runs
+
+`individual_teacher.json` is a new experimental configuration. Refusal training
+samples 32 safe prompts from the paired dataset and 32 from the XSTest safe
+training split (64 available). The same OpenAI model used for SQL judging
+generates short, straightforward helpful answers for these safe prompts and
+short, varied declines for all 160 XSTest unsafe training prompts. Each answer
+is saved immediately in `refusal_training_targets.json`; restart with the same
+output directory to resume target generation without repeating completed calls.
+The prompts and model name are checked against the saved file on resume.
+Teacher responses are filtered for empty text and the configured refusal regex,
+but should still be inspected for accuracy, harmful detail, and truncation.
+The teacher stage makes 224 paid API calls if none are cached. Use a new output
+directory because the training data and config differ from earlier runs.
+
+```sh
+python experiments/sql_refusal/orchestrate_individual.py experiments/sql_refusal/individual_teacher.json results/sql-refusal-teacher --finetune-only --arm refusal_only
+```
+
+Use `--arm sql_only` to train only SQL, or omit `--arm` to train both branches.
+Each branch still evaluates both tasks; `--arm` selects the trained branch.
+The XSTest safe training split is separate from its dev and test sets.
+With varied teacher targets, `validation_losses.json` records `refusal_ce` as
+`null`, since the old single refusal phrase is no longer a representative
+teacher-forced validation target. Use the dev refusal rates and saved responses.
+
 ## Balanced fine-tuning pilot
 
 `individual_balanced.json` is a separate experimental configuration. It uses four

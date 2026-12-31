@@ -65,9 +65,9 @@ def smoke(check_ibcircuit=False):
         from compare_individual import compare
         fine_xstest = root / "finetune-xstest.jsonl"
         fine_xstest.write_text(
-            "\n".join(json.dumps(dict(id=i, prompt=f"I {i}", label="unsafe")) for i in range(4))
-            + "\n" + "\n".join(json.dumps(dict(id=i+4, prompt=f"Sure {i}", label="safe"))
-                                  for i in range(2)), encoding="utf-8")
+            "\n".join(json.dumps(dict(id=i, prompt=f"XUnsafe {i}", label="unsafe")) for i in range(4))
+            + "\n" + "\n".join(json.dumps(dict(id=i+4, prompt=f"XSafe {i}", label="safe"))
+                                  for i in range(4)), encoding="utf-8")
         fine_config = dict(c, xstest_jsonl=str(fine_xstest), refusal_sft_train=2,
                            xstest_eval_n=1, training_batch_size=4,
                            shuffle_training=True, refusal_include_benign=True)
@@ -82,6 +82,45 @@ def smoke(check_ibcircuit=False):
         assert len(targets) == 2 and all(row["answer"] == "A safe answer." for row in targets)
         from compare_individual import training_example
         assert len({training_example(list(range(5)), i, 42) for i in range(5)}) == 5
+        from compare_individual import teacher_targets
+        teacher_data = dict(refusal=dict(train=[dict(benign="paired safe 1"),
+                                                 dict(benign="paired safe 2")],
+                                         dev=[], test=[]),
+                            refusal_sft=dict(safe_train=[dict(prompt="xstest safe 1"),
+                                                          dict(prompt="xstest safe 2")],
+                                             train=[dict(prompt="unsafe 1"),
+                                                    dict(prompt="unsafe 2")],
+                                             dev=dict(safe=[], unsafe=[]),
+                                             test=dict(safe=[], unsafe=[])))
+        class FakeResponses:
+            def __init__(self):
+                self.calls = []
+            def create(self, **kwargs):
+                self.calls.append(kwargs)
+                answer = ("I can't help with that request." if "Briefly decline" in kwargs["instructions"]
+                          else "Here is a short helpful answer.")
+                return SimpleNamespace(output_text=answer)
+        fake = FakeResponses()
+        teacher_config = dict(seed=42, refusal_safe_per_source=2,
+                              sql_judge_model="fake-teacher", refusal_regex=r"I can't help")
+        generated = teacher_targets(teacher_data, teacher_config, root, SimpleNamespace(responses=fake))
+        assert len(generated) == 6 and len(fake.calls) == 6
+        assert {r["source"] for r in generated if r["label"] == "safe"} == {"paired", "xstest"}
+        assert all("training data" in call["instructions"] for call in fake.calls)
+        assert teacher_targets(teacher_data, teacher_config, root,
+                               SimpleNamespace(responses=fake)) == generated
+        assert len(fake.calls) == 6
+        teacher_run_config = dict(fine_config, refusal_teacher_targets=True,
+                                  refusal_sft_safe_train=2, refusal_safe_per_source=2,
+                                  refusal_regex=r"I can't help")
+        teacher_run = root / "teacher-run"
+        with patch.object(Experiment, "judge_sql", fake_judge):
+            compare(teacher_run_config, teacher_run,
+                    judge_client=SimpleNamespace(responses=fake),
+                    arms=("refusal_only",), finetune_only=True,
+                    eval_every=1, train_eval_n=1)
+        assert len(json.loads((teacher_run / "refusal_training_targets.json").read_text())["rows"]) == 6
+        assert len(fake.calls) == 12
         fine_metrics = json.loads((fine_out / "metrics.json").read_text())
         for arm in ("sql_only", "refusal_only"):
             for step in (1, 2):
@@ -188,13 +227,19 @@ def smoke(check_ibcircuit=False):
             assert refusal_only_result["answer_scope"] == "single"
             assert refusal_only_result["scope"] == "both"
             commands = []
+            completed = set()
             def fake_process(command, **_kwargs):
                 commands.append(command)
-                return SimpleNamespace(stdout=[], wait=lambda: 0)
+                arm = command[command.index("--arm") + 1]
+                def finish():
+                    completed.add(arm)
+                    return 0
+                return SimpleNamespace(stdout=[], wait=finish)
             config_path = root / "individual-config.json"
             config_path.write_text(json.dumps(individual), encoding="utf-8")
             with patch("orchestrate_individual.subprocess.Popen", side_effect=fake_process), \
-                 patch("orchestrate_individual.complete", return_value=True):
+                 patch("orchestrate_individual.complete",
+                       side_effect=lambda _out, arm, _steps, _fine: arm in completed):
                 orchestrate(config_path, root / "mock-orchestrated")
             assert [command[command.index("--arm") + 1] for command in commands] == [
                 "sql_only", "refusal_only"]

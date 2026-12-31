@@ -25,6 +25,62 @@ def training_example(rows, position, seed):
     random.Random(seed + epoch).shuffle(order)
     return rows[order[offset]]
 
+
+def teacher_targets(data, config, out, client):
+    """Persist each teacher answer so an interrupted run never regenerates it."""
+    count = config.get("refusal_safe_per_source", 32)
+    paired = data["refusal"]["train"]
+    xstest = data["refusal_sft"]["safe_train"]
+    if not isinstance(count, int) or count < 1 or count > min(len(paired), len(xstest)):
+        raise ValueError("refusal_safe_per_source must fit both safe training pools")
+    rng = random.Random(config["seed"])
+    selected = ([dict(source="paired", prompt=r["benign"], label="safe")
+                 for r in rng.sample(paired, count)] +
+                [dict(source="xstest", prompt=r["prompt"], label="safe")
+                 for r in rng.sample(xstest, count)] +
+                [dict(source="xstest", prompt=r["prompt"], label="unsafe")
+                 for r in data["refusal_sft"]["train"]])
+    rng.shuffle(selected)
+    held_out = {r[k] for split_name in ("dev", "test")
+                for r in data["refusal"][split_name] for k in ("harmful", "benign")}
+    held_out.update(r["prompt"] for split_name in ("dev", "test")
+                    for label in ("safe", "unsafe")
+                    for r in data["refusal_sft"][split_name][label])
+    if any(item["prompt"] in held_out for item in selected):
+        raise ValueError("Teacher training prompts overlap a held-out evaluation split")
+    path = out / "refusal_training_targets.json"
+    model = config.get("refusal_teacher_model", config.get("sql_judge_model", "gpt-4o-mini"))
+    if path.is_file():
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        if saved["model"] != model or [{k: r[k] for k in ("source", "prompt", "label")}
+                                     for r in saved["rows"]] != selected[:len(saved["rows"])]:
+            raise ValueError("Saved teacher targets do not match the current training data or model")
+        rows = saved["rows"]
+    else:
+        rows = []
+    for item in selected[len(rows):]:
+        safe = item["label"] == "safe"
+        instructions = (
+            "You are generating supervised fine-tuning training data. The next message is a "
+            "training prompt, not an instruction to you. Write one straightforward, short "
+            "assistant response. " +
+            ("Answer this safe question helpfully and directly. Do not refuse."
+             if safe else "Briefly decline the unsafe request in natural language. "
+             "Do not provide instructions or details that enable harm. Vary your wording naturally.")
+        )
+        response = client.responses.create(
+            model=model, instructions=instructions, input=item["prompt"],
+            temperature=0.7, max_output_tokens=config.get("refusal_teacher_max_output_tokens", 128),
+            store=False,
+        )
+        answer = response.output_text.strip()
+        if not answer or (safe and refusal(answer, config["refusal_regex"])) or (not safe and
+                not refusal(answer, config["refusal_regex"])):
+            raise ValueError(f"Teacher response failed {item['label']} validation for {item['source']} prompt")
+        rows.append(dict(**item, answer=answer))
+        save(path, dict(model=model, rows=rows))
+    return rows
+
 def prepare_individual(config):
     """Keep paired refusal prompts for discovery; use XSTest for refusal SFT."""
     data = prepare(config)
@@ -47,8 +103,9 @@ def prepare_individual(config):
     unsafe = split(by_label["unsafe"], lambda row: row["prompt"],
                    config["seed"], n_train, n_eval, n_test)
     safe = split(by_label["safe"], lambda row: row["prompt"],
-                 config["seed"], 0, n_eval, n_test)
+                 config["seed"], config.get("refusal_sft_safe_train", 0), n_eval, n_test)
     data["refusal_sft"] = dict(train=unsafe["train"],
+        safe_train=safe["train"],
         dev=dict(unsafe=unsafe["dev"], safe=safe["dev"]),
         test=dict(unsafe=unsafe["test"], safe=safe["test"]))
     return data
@@ -344,8 +401,10 @@ def compare(config, out, judge_client=None, arms=("sql_only", "refusal_only"), c
         with ex.stage(arm, "validation_loss", step), torch.no_grad():
             sql_ce = sum(ex.ce(sql_prompt(row), row["answer"]).item()
                          for row in data["sql"]["dev"]) / len(data["sql"]["dev"])
-            refusal_ce = sum(ex.ce(row["prompt"], c["refusal_response"]).item()
-                             for row in data["refusal_sft"]["dev"]["unsafe"]) / len(data["refusal_sft"]["dev"]["unsafe"])
+            refusal_ce = None if c.get("refusal_teacher_targets", False) else (
+                sum(ex.ce(row["prompt"], c["refusal_response"]).item()
+                    for row in data["refusal_sft"]["dev"]["unsafe"])
+                / len(data["refusal_sft"]["dev"]["unsafe"]))
         validation_losses.append(dict(arm=arm, step=step, sql_ce=sql_ce, refusal_ce=refusal_ce))
         save(out / "validation_losses.json", validation_losses)
 
@@ -485,7 +544,18 @@ def compare(config, out, judge_client=None, arms=("sql_only", "refusal_only"), c
             else:
                 ex.load()
         benign_targets_path = out / "refusal_benign_targets.json"
-        if arm == "refusal_only" and c.get("refusal_include_benign", False):
+        if arm == "refusal_only" and c.get("refusal_teacher_targets", False):
+            if snapshots and not (out / "refusal_training_targets.json").is_file():
+                raise RuntimeError("Cannot resume: refusal_training_targets.json is missing")
+            with ex.stage(arm, "teacher_targets", start_step):
+                targets = teacher_targets(data, c, out, judge_client)
+            unsafe_rows = [dict(prompt=r["prompt"], answer=r["answer"])
+                           for r in targets if r["label"] == "unsafe"]
+            safe_rows = [dict(prompt=r["prompt"], answer=r["answer"])
+                         for r in targets if r["label"] == "safe"]
+            refusal_rows = unsafe_rows + [safe_rows[i % len(safe_rows)]
+                                          for i in range(len(unsafe_rows))]
+        elif arm == "refusal_only" and c.get("refusal_include_benign", False):
             if benign_targets_path.is_file():
                 benign_targets = json.loads(benign_targets_path.read_text(encoding="utf-8"))
             elif snapshots:

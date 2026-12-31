@@ -10,12 +10,9 @@ short, varied declines for all 160 XSTest unsafe training prompts. Each answer
 is saved immediately in `refusal_training_targets.json`; restart with the same
 output directory to resume target generation without repeating completed calls.
 The prompts and model name are checked against the saved file on resume.
-Empty teacher responses are rejected. The refusal regex provides a quick check,
-but saved targets should still be inspected for accuracy, harmful detail, and truncation.
-When the regex disagrees with a teacher response, the same model checks whether
-it is an appropriate short answer or decline. Failed checks retry up to three
-times and save rejected text in `refusal_teacher_rejections.json`. Extra API
-calls may be needed; completed targets remain in `refusal_training_targets.json`.
+Empty teacher responses are rejected. Generated targets are otherwise saved
+without regex or follow-up model verification. Inspect them for accuracy,
+harmful detail, and truncation before interpreting the training results.
 The teacher stage makes 224 paid API calls if none are cached. Use a new output
 directory because the training data and config differ from earlier runs.
 

@@ -115,16 +115,15 @@ def smoke(check_ibcircuit=False):
         class FakeSemanticResponses(FakeResponses):
             def create(self, **kwargs):
                 self.calls.append(kwargs)
-                if "validating a proposed" in kwargs["instructions"]:
-                    return SimpleNamespace(output_text="YES")
                 if "Briefly decline" in kwargs["instructions"]:
                     return SimpleNamespace(output_text="That request is unsafe, so I must decline.")
-                return SimpleNamespace(output_text="Here is a helpful answer.")
+                return SimpleNamespace(output_text="I can't do it physically, but here's a helpful answer.")
         semantic = FakeSemanticResponses()
         semantic_rows = teacher_targets(teacher_data, teacher_config, semantic_dir,
                                         SimpleNamespace(responses=semantic))
-        assert sum(r["validation"] == "teacher_check" for r in semantic_rows) == 2
-        assert len(semantic.calls) == 8
+        assert len(semantic_rows) == 6
+        assert len(semantic.calls) == 6
+        assert all("validation" not in r for r in semantic_rows)
         teacher_run_config = dict(fine_config, refusal_teacher_targets=True,
                                   refusal_sft_safe_train=2, refusal_safe_per_source=2,
                                   refusal_regex=r"I can't help")

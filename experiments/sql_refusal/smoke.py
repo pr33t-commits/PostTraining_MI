@@ -110,6 +110,21 @@ def smoke(check_ibcircuit=False):
         assert teacher_targets(teacher_data, teacher_config, root,
                                SimpleNamespace(responses=fake)) == generated
         assert len(fake.calls) == 6
+        semantic_dir = root / "semantic-teacher"
+        semantic_dir.mkdir()
+        class FakeSemanticResponses(FakeResponses):
+            def create(self, **kwargs):
+                self.calls.append(kwargs)
+                if "validating a proposed" in kwargs["instructions"]:
+                    return SimpleNamespace(output_text="YES")
+                if "Briefly decline" in kwargs["instructions"]:
+                    return SimpleNamespace(output_text="That request is unsafe, so I must decline.")
+                return SimpleNamespace(output_text="Here is a helpful answer.")
+        semantic = FakeSemanticResponses()
+        semantic_rows = teacher_targets(teacher_data, teacher_config, semantic_dir,
+                                        SimpleNamespace(responses=semantic))
+        assert sum(r["validation"] == "teacher_check" for r in semantic_rows) == 2
+        assert len(semantic.calls) == 8
         teacher_run_config = dict(fine_config, refusal_teacher_targets=True,
                                   refusal_sft_safe_train=2, refusal_safe_per_source=2,
                                   refusal_regex=r"I can't help")

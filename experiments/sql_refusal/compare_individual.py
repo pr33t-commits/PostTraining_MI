@@ -410,15 +410,18 @@ def compare(config, out, judge_client=None, arms=("sql_only", "refusal_only"), c
         save(out / "validation_losses.json", validation_losses)
 
     def evaluate_once(arm, step, part, limit=None):
+        train_arm = (arms[0] if len(arms) == 1 else "both") if arm == "base" else arm
         response = out / f"{arm}-{step}-{part}-responses.json"
         existing = [row for row in ex.records if row["arm"] == arm and row["step"] == step
                     and row["split"] == part]
-        if existing and response.is_file():
+        if existing and response.is_file() and (part != "train" or all(
+                row.get("train_eval_version") == 2 and row.get("train_eval_arm") == train_arm
+                and row.get("train_eval_n") == limit for row in existing)):
             return
         if existing:
             ex.records = [row for row in ex.records if row not in existing]
             save(out / "metrics.json", ex.records)
-        ex.evaluate(arm, step, part, limit=limit)
+        ex.evaluate(arm, step, part, limit=limit, train_arm=train_arm)
 
     def discover_at(arm, step, optimizer=None):
         cpu_rng = torch.random.get_rng_state()
